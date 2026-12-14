@@ -1,0 +1,11 @@
+#!/bin/sh
+# Failure/hang injection for "7z a" calls. A counter file ($SHIM_CNT) numbers the "a" calls.
+#   FAIL_PASS=n   the n-th "7z a" call fails (leaving a fake archive.tmp behind)
+#   BLOCK_PASS=n  the n-th "7z a" call just sleeps (as if it were a long compression)
+if [ "$1" = "a" ]; then
+  n=$(cat "${SHIM_CNT:?}" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$SHIM_CNT"
+  arc=""; for a in "$@"; do case "$a" in *.7z) arc="$a";; esac; done
+  if [ "$n" = "${FAIL_PASS:-0}" ]; then echo "shim: failing pass $n" >&2; : > "$arc.tmp"; exit 2; fi
+  if [ "$n" = "${BLOCK_PASS:-0}" ]; then : > "$arc.tmp"; exec sleep 120; fi
+fi
+exec "${REAL_7Z:?}" "$@"
