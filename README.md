@@ -6,7 +6,7 @@
 
 **Extract, verify, clean and recompress your PlayStation 2 game archives, in one command.**
 
-Turns a folder of `.7z` PS2 dumps into a consistent, verified, fast-to-extract library.
+Turns a folder of `.7z` PS2 dumps into a highly compressed, consistent, verified, fast-to-extract library.
 
 [![Release](https://img.shields.io/github/v/release/zencatalyst/ps2-archive-cleanser?color=blue)](https://github.com/zencatalyst/ps2-archive-cleanser/releases/latest)
 [![License: GPL v2+](https://img.shields.io/badge/license-GPL--2.0--or--later-blue.svg)](#-license)
@@ -231,7 +231,7 @@ Run `./ps2_archive_cleanser.sh --help` for the full text. All options below **ex
 | `--ramdisk-dir <DIR>` | Extract into `<DIR>/temporary-extracted-archives` on a `tmpfs`/`ramfs` mount. Works in interactive **and** `-y` mode. | off |
 | `--compression-threads <N>` | LZMA2 compression thread count (`-mmt`): even integer from `4` to `32`. Works in interactive **and** `-y` mode. All valid values produce bit-identical archives; also scales `-mmemuse`. | `4` |
 | `--env-ram-usage <VAL>` | Override assumed OS/environment RAM usage (`128m` to `1024g`, e.g. `512m`, `1g`, `8g`). Works in interactive, `-y`, and `--ram-usage-guide` modes. Rejected during execution if ≥ detected `MemTotal`. | `3g` |
-| `--force-with-risks` | Let `-y` proceed despite CPU threads `< 4`, usable RAM (`MemTotal`) below the required threshold, target free space `< 24.00 GiB`, or ramdisk free space `< 8.50 GiB`. | off |
+| `--force-with-risks` | Let `-y` proceed despite CPU threads `< 4`, usable RAM (`MemTotal`) below the required threshold, target free space `< 24.00 GiB`, or ramdisk-based staging directory free space `< 8.50 GiB`. | off |
 
 ### Examples
 
