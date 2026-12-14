@@ -1,0 +1,7 @@
+#!/bin/sh
+# GNU-coreutils-like nproc on a pretend machine of ${TRUE_CPUS:-8} CPUs:
+# OMP_NUM_THREADS overrides the count, OMP_THREAD_LIMIT caps it (this is what the real nproc does).
+n=${TRUE_CPUS:-8}
+[ -n "${OMP_NUM_THREADS:-}" ] && n=$OMP_NUM_THREADS
+[ -n "${OMP_THREAD_LIMIT:-}" ] && [ "$n" -gt "$OMP_THREAD_LIMIT" ] && n=$OMP_THREAD_LIMIT
+echo "$n"
