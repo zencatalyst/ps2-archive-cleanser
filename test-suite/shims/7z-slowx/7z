@@ -1,0 +1,4 @@
+#!/bin/sh
+# Prints $SHIM_X_TEXT (printf %b escapes allowed) as fake extraction progress, waits, then runs the real "7z x".
+if [ "$1" = "x" ]; then printf '%b' "${SHIM_X_TEXT:-}"; sleep "${SHIM_X_SLEEP:-3}"; fi
+exec "${REAL_7Z:?}" "$@"
