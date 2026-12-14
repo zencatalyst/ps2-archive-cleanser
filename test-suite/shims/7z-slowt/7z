@@ -1,0 +1,4 @@
+#!/bin/sh
+# "7z t" just sleeps (as a very long test would); everything else runs the real 7z.
+if [ "$1" = "t" ]; then exec sleep "${SHIM_T_SLEEP:-120}"; fi
+exec "${REAL_7Z:?}" "$@"
