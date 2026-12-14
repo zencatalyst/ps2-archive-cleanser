@@ -1,0 +1,4 @@
+#!/bin/sh
+# Logs every 7z invocation (one line per call) to $SHIM_LOG, then runs the real 7z ($REAL_7Z).
+echo "$*" >> "${SHIM_LOG:?}"
+exec "${REAL_7Z:?}" "$@"
