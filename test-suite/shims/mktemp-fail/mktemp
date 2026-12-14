@@ -1,0 +1,3 @@
+#!/bin/sh
+# mktemp that always fails (as when the temp file system is full)
+exit 1
