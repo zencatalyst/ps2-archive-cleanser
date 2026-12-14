@@ -1,0 +1,4 @@
+#!/bin/sh
+# Makes "7z t" (the integrity test) fail; everything else runs the real 7z.
+if [ "$1" = "t" ]; then echo "shim: failing 7z t" >&2; exit 2; fi
+exec "${REAL_7Z:?}" "$@"
