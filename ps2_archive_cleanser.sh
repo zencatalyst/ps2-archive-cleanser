@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 
-# ps2_archive_cleanser.sh (v1.0.0-2026-11-09 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment.
+# ps2_archive_cleanser.sh (v2.5.9-2026-12-13 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment.
 
 set -euo pipefail
 avail_locales=$(locale -a 2>/dev/null || true)
-if grep -qiE '^C\.utf-?8$' <<< "$avail_locales"; then
-    export LC_ALL=C.UTF-8
-else
-    export LC_ALL=C
-fi
+case $'\n'"${avail_locales,,}"$'\n' in
+    *$'\nc.utf8\n'*|*$'\nc.utf-8\n'*)
+        export LC_ALL=C.UTF-8
+        ;;
+    *)
+        export LC_ALL=C
+        ;;
+esac
 unset avail_locales
+unset CDPATH
 
 # ==============================================================================
 # Signal Trap & Background Process Cleanup
@@ -17,10 +21,46 @@ unset avail_locales
 active_pid=""
 active_ext_dir=""
 active_new_archive=""
+GAMES_DIR=""
 EXTRACTED_ROOT_DIR=""
 PROCESSED_ROOT_DIR=""
+LOG_TMP_DIR=""
+created_games_dir=0
 created_extracted_root=0
 created_processed_root=0
+
+validate_tmp_dir() {
+    local tmp_base="${TMPDIR:-/tmp}"
+    if [[ ! -e "$tmp_base" ]]; then
+        echo "Error: Temporary directory \"$tmp_base\" does not exist (it must exist and be a writable directory)."
+        exit 1
+    fi
+    if [[ ! -d "$tmp_base" ]]; then
+        echo "Error: Temporary path \"$tmp_base\" is not a directory (it must exist and be a writable directory)."
+        exit 1
+    fi
+    if [[ ! -w "$tmp_base" || ! -x "$tmp_base" ]]; then
+        echo "Error: Temporary directory \"$tmp_base\" is not writable or accessible (permission denied)."
+        exit 1
+    fi
+}
+
+ensure_log_tmp_dir() {
+    local tmp_base="${TMPDIR:-/tmp}"
+    if [[ -z "$LOG_TMP_DIR" || ! -d "$LOG_TMP_DIR" ]]; then
+        if ! LOG_TMP_DIR=$(mktemp -d "${tmp_base%/}/ps2_archive_cleanser.XXXXXX" 2>/dev/null); then
+            LOG_TMP_DIR=""
+            fail_game "Error: Failed to create temporary log directory in \"$tmp_base\" (check permissions and available space)."
+        fi
+    fi
+}
+
+cleanup_log_tmp_dir() {
+    if [[ -n "$LOG_TMP_DIR" && -d "$LOG_TMP_DIR" ]]; then
+        rm -rf "$LOG_TMP_DIR"
+    fi
+    LOG_TMP_DIR=""
+}
 
 cleanup_staging_roots() {
     if [[ "$created_processed_root" -eq 1 && -n "$PROCESSED_ROOT_DIR" && -d "$PROCESSED_ROOT_DIR" ]]; then
@@ -28,6 +68,9 @@ cleanup_staging_roots() {
     fi
     if [[ "$created_extracted_root" -eq 1 && -n "$EXTRACTED_ROOT_DIR" && -d "$EXTRACTED_ROOT_DIR" ]]; then
         rmdir "$EXTRACTED_ROOT_DIR" 2>/dev/null || true
+    fi
+    if [[ "$created_games_dir" -eq 1 && -n "$GAMES_DIR" && -d "$GAMES_DIR" ]]; then
+        rmdir "$GAMES_DIR" 2>/dev/null || true
     fi
 }
 
@@ -46,6 +89,7 @@ cleanup_on_exit() {
         rm -f "$active_new_archive" "${active_new_archive}".tmp* 2>/dev/null || true
     fi
     active_new_archive=""
+    cleanup_log_tmp_dir
     cleanup_staging_roots
     exit "$exit_code"
 }
@@ -67,6 +111,7 @@ cleanup_on_signal() {
         rm -f "$active_new_archive" "${active_new_archive}".tmp* 2>/dev/null || true
     fi
     active_new_archive=""
+    cleanup_log_tmp_dir
     cleanup_staging_roots
     echo "Operation aborted."
     exit 130
@@ -93,6 +138,7 @@ fail_game() {
         rm -f "$active_new_archive" "${active_new_archive}".tmp* 2>/dev/null || true
     fi
     active_new_archive=""
+    cleanup_log_tmp_dir
     cleanup_staging_roots
     exit 1
 }
@@ -101,6 +147,37 @@ abort_on_eof() {
     echo ""
     echo "Operation aborted (EOF)."
     exit 1
+}
+
+# Helper function to prompt for a validated yes/no answer (re-prompts on invalid input)
+# Usage: ask_yn "<prompt>" <y|n>
+# Returns: 0 for yes, 1 for no (exits 1 on EOF via abort_on_eof)
+ask_yn() {
+    local prompt="$1"
+    local default_ans="$2"
+    local reply
+
+    while true; do
+        read -r -p "$prompt" reply || abort_on_eof
+        case "${reply,,}" in
+            y|yes)
+                return 0
+                ;;
+            n|no)
+                return 1
+                ;;
+            "")
+                if [[ "${default_ans,,}" == "y" ]]; then
+                    return 0
+                else
+                    return 1
+                fi
+                ;;
+            *)
+                echo "Invalid response. Please enter 'y' or 'n' (or press Enter for default)."
+                ;;
+        esac
+    done
 }
 
 trap cleanup_on_exit EXIT
@@ -157,25 +234,33 @@ print_help() {
     echo "recompressing, and multi-format timestamp alignment."
     echo ""
     echo "- This script recompresses game files (i.e. ISO, BIN, CUE) aggressively and"
-    echo "  efficiently with LZMA2 algorithm and using 8 compression threads. The target"
-    echo "  dictionary size is 256 MiB. Every resulting archive has 2 or 3 internal"
-    echo "  blocks (depending on the existence of jxl and/or pdf files in the original"
-    echo "  archive). These blocks are independent of each other and can be extracted"
-    echo "  separately and quickly without needing to extract the whole archive first."
+    echo "  efficiently with LZMA2 using 4 compression threads by default (configurable"
+    echo "  via '--compression-threads' from 4 to 32 in even steps). The target"
+    echo "  dictionary size is 512 MiB (512 MiB parallel chunks), and all valid even"
+    echo "  thread counts produce bit-identical archives. Every resulting archive has 2"
+    echo "  or 3 internal blocks (depending on the existence of jxl and/or pdf files in"
+    echo "  the original archive). These blocks are independent and can be extracted"
+    echo "  separately without needing to extract the whole archive first."
     echo ""
     echo "- The resulting archives have an internal structure that allows them to be"
-    echo "  extracted rapidly since the extraction software (e.g. 7-zip, Peazip, etc.)"
-    echo "  can use 8+ threads to decompress them efficiently. The extraction speedup"
-    echo "  is 4.5-10X compared to single-threaded LZMA archives."
+    echo "  extracted rapidly since extraction software (e.g. 7-Zip, PeaZip, etc.) can"
+    echo "  use multiple threads (up to 9 on DVD-5 and 16 on DVD-9) to decompress them"
+    echo "  in parallel with a large speedup over single-threaded LZMA archives."
     echo ""
-    echo "- Every input archive is validated to ensure a flat root directory structure,"
-    echo "  matching base filenames (including multi-track \"Name (Track n).bin\" layouts),"
-    echo "  valid CUE sheet FILE references, and exact sector alignment (2048-byte ISO"
-    echo "  or 2352-byte raw BIN sectors). The script also inspects the disc filesystem"
-    echo "  to verify a valid root SYSTEM.CNF, a \"BOOT2 = cdrom0:\" entry, and the"
-    echo "  existence of the target boot executable inside the disc image."
+    echo "- Only single-volume, unencrypted .7z input archives are accepted (other archive"
+    echo "  formats such as .zip, .rar, .wim, .tar/.gz/.bz2/.xz/.zst, and split volumes"
+    echo "  are ignored; convert them to .7z first, e.g. with PeaZip Store mode, see"
+    echo "  README.md). Every input archive is validated to ensure a flat root directory"
+    echo "  structure, matching base filenames (including multi-track \"Name (Track n).bin\""
+    echo "  layouts), valid CUE sheet FILE references, exact sector alignment (2048-byte"
+    echo "  ISO or 2352-byte raw BIN sectors), and PS2 limits (max 100 input files with at"
+    echo "  most 99 non-.txt files, 8,152 MiB ISO, 808 MiB combined BIN tracks, 39.875 MiB"
+    echo "  combined JXL/PDF extras, and 8,192 MiB total uncompressed size; generated"
+    echo "  Verification.txt is capped at 128 KiB). The script also inspects the disc"
+    echo "  filesystem to verify a valid root SYSTEM.CNF, a \"BOOT2 = cdrom0:\" entry, and"
+    echo "  the existence of the target boot executable inside the disc image."
     echo ""
-    echo "- If a Redump PlayStation 2 \".dat\" XML file is present in the working"
+    echo "- If a Redump PlayStation 2 \".dat\" XML file is present in the target"
     echo "  directory, the script automatically detects it and offers two-stage"
     echo "  verification: a fast pre-flight check (filename, size, and CRC32) before"
     echo "  extraction, followed by a full cryptographic check (filename, size, and"
@@ -196,12 +281,17 @@ print_help() {
     echo "      Display this help message and exit."
     echo "  -v, --version"
     echo "      Display version and license information and exit."
+    echo "  --ram-usage-guide"
+    echo "      Display the per-thread RAM usage and requirement table (in GiB) for all"
+    echo "      valid '--compression-threads' values (4 to 32) and exit. May be"
+    echo "      combined with '--env-ram-usage <VAL>' to render a custom table."
     echo "  -y, --yes"
     echo "      Run in non-interactive mode. Automatically answers 'yes' to workflow"
     echo "      confirmation prompts (scanning, validation, creating PS2-Games/, and"
     echo "      launching) and applies safe defaults unless overridden by option flags."
-    echo "      Requires '-t' / '--timestamp'. All option flags below (except"
-    echo "      '--ramdisk-dir') require '-y'."
+    echo "      Requires '-t' / '--timestamp'. All option flags below (except '-d' /"
+    echo "      '--target-dir', '--ramdisk-dir', '--compression-threads', and"
+    echo "      '--env-ram-usage') require '-y'."
     echo "  -t, --timestamp <ISO8601|first>"
     echo "      Required with '-y'. Set the base archive timestamp to a custom ISO 8601"
     echo "      date/time (YYYY-MM-DDTHH:mm:ss±hh:mm, minimum 2014-01-01T00:00:00Z) or"
@@ -213,52 +303,95 @@ print_help() {
     echo "      Skip duplicate archives that already exist in PS2-Games/ and move them"
     echo "      to Skipped-PS2-Game-Archives/, or reprocess and overwrite them"
     echo "      (default with -y: '--skip-existing')."
-    echo "  --integrity-test, --no-integrity-test"
-    echo "      Enable or disable the '7z t' archive integrity test on newly created"
-    echo "      archives in Step 9 (default with -y: '--integrity-test')."
+    echo "  --output-archives-test, --no-output-archives-test"
+    echo "      Enable or disable the '7z t' test on newly created (output) archives"
+    echo "      in Step 9 (default with -y: '--output-archives-test')."
+    echo "  --input-archives-test, --no-input-archives-test"
+    echo "      Enable or disable a read-only '7z t' test on the remaining input"
+    echo "      archives during setup before launch (default with -y:"
+    echo "      '--no-input-archives-test'). Tests every remaining archive and lists"
+    echo "      all failures before exiting."
+    echo "  --validate-only"
+    echo "      Run setup and validation in non-interactive mode, print the summary,"
+    echo "      and exit without modifying any files (default with -y: off)."
+    echo "      Fail-fast like a real run; does not check disc contents"
+    echo "      (SYSTEM.CNF/BOOT2) and cannot guarantee later runtime conditions"
+    echo "      (RAM, free space, or file changes). Combine with"
+    echo "      '--input-archives-test' to also test input archive integrity."
     echo "  --display-hash <SHA-1|SHA-512|SHA3-512>"
     echo "      Select the hash algorithm displayed for extracted files in Step 3"
     echo "      (default with -y: 'SHA-1')."
+    echo "  -d, --target-dir <DIR>"
+    echo "      Specify the directory containing your .7z game archives (defaults to the"
+    echo "      current working directory). Can be used in both interactive and"
+    echo "      non-interactive ('-y') modes."
     echo "  --ramdisk-dir <DIR>"
     echo "      Extract game archives into '<DIR>/temporary-extracted-archives' on a"
     echo "      ramdisk (tmpfs/ramfs) to reduce SSD/HDD wear and speed up processing."
     echo "      Can be used in both interactive and non-interactive ('-y') modes."
-    echo "      Recommended for systems with at least 24 GB of RAM (18.5 GiB free) and"
-    echo "      at least 9.00 GiB of free space in '<DIR>'."
+    echo "      Recommended for systems with at least 24 GiB of RAM (18.51 GiB free at"
+    echo "      4 threads) and at least 8.50 GiB of free space in '<DIR>'."
+    echo "  --compression-threads <N>"
+    echo "      Set the LZMA2 compression thread count ('-mmt') to an even integer from"
+    echo "      4 to 32 (default: 4). Can be used in both interactive and '-y' modes."
+    echo "      All valid values produce bit-identical archives; higher values require"
+    echo "      more RAM (~11.51 GiB at 4 threads up to ~89.60 GiB at 32 threads) and"
+    echo "      also scale the extraction/testing ('-mmemuse') memory budget."
+    echo "  --env-ram-usage <VAL>"
+    echo "      Override the assumed usable OS/environment RAM usage (default: '3g')."
+    echo "      Accepts an integer with 'm' (MiB) or 'g' (GiB) suffix from '128m' to"
+    echo "      '1024g' (e.g. '512m', '1g', '8g'). Can be used in interactive, '-y',"
+    echo "      and '--ram-usage-guide' modes. Rejected during execution if >= the"
+    echo "      system's detected usable RAM ('MemTotal')."
     echo "  --force-with-risks"
-    echo "      Proceed in non-interactive mode even if system RAM is below the"
-    echo "      recommended threshold (< 16 GB, or < 24 GB with '--ramdisk-dir'), free"
-    echo "      disk space is under 24.00 GiB, or free ramdisk space is under 9.00 GiB."
+    echo "      Proceed in non-interactive mode even if CPU threads are under 4,"
+    echo "      usable system RAM ('MemTotal') is below the required threshold"
+    echo "      (14.51 GiB disk / 22.51 GiB '--ramdisk-dir' / 38.51 GiB ramdisk"
+    echo "      target at 4 threads and default '3g' env RAM; scales with"
+    echo "      '--compression-threads' and '--env-ram-usage'), free target space is"
+    echo "      under 24.00 GiB, or free ramdisk space is under 8.50 GiB."
     echo ""
-    echo "Warning: This script uses ~11.4 GiB (~12.2 GB) of RAM during the compression"
-    echo "step (i.e. step 8), and using '--ramdisk-dir' requires up to an additional"
-    echo "~8.5 GiB (~9.1 GB) of RAM to stage extracted DVD-9 disc files in memory."
-    echo "Thus, running it may cause a system freeze when there is not enough free memory."
-    echo "Modern operating systems use swap space to increase the available free memory."
-    echo "In this case, the compression step may succeed but it slows down."
+    echo "Warning: At the default 4 threads ('-md=512m'), this script uses up to ~11.51"
+    echo "GiB of RAM during compression (step 8), scaling up to ~89.60 GiB at 32 threads."
+    echo "Using '--ramdisk-dir' requires up to an additional ~8.00 GiB of RAM to stage"
+    echo "extracted DVD-9 disc files in memory (uncompressed size is capped at 8,192"
+    echo "MiB). Running with a ramdisk-backed target directory (tmpfs/ramfs) can use up"
+    echo "to ~35.51 GiB at 4 threads for a single 8 GiB archive (at least 40 GiB RAM +"
+    echo "8 GiB swap recommended, scaling with '--compression-threads'). Running without"
+    echo "enough free memory may cause a system freeze or heavy swapping."
     echo ""
-    echo "System requirements:"
+    echo "System requirements (for default 4 compression threads; higher CPU thread"
+    echo "counts speed up parallel extraction/testing and higher '--compression-threads'):"
     echo ""
     echo "- Minimum system specs (tolerable performance):"
-    echo "  RAM: 16 GB + 4 GB swap"
-    echo "  CPU: 4 cores (min. 8 threads)"
+    echo "  RAM: 16 GiB + 4 GiB swap"
+    echo "  CPU: 2 cores (min. 4 threads)"
     echo "  Storage: 2.5\" HDD (min. 24 GiB free space)"
     echo ""
-    echo "- Medium system specs (moderate performance):"
-    echo "  RAM: 16 GB + 8 GB swap"
-    echo "  CPU: 8 cores (min. 12 threads)"
+    echo "- Budget system specs (moderate performance):"
+    echo "  RAM: 16 GiB + 8 GiB swap"
+    echo "  CPU: 4 cores (min. 8 threads)"
     echo "  Storage: 3.5\" HDD (min. 24 GiB free space)"
     echo ""
-    echo "- High-end system specs (high performance):"
-    echo "  RAM: 24 GB + 8 GB swap"
-    echo "  CPU: 12 cores (min. 16 threads)"
+    echo "- Medium system specs (good performance):"
+    echo "  RAM: 24 GiB + 8 GiB swap (required for --ramdisk-dir)"
+    echo "  CPU: 6 cores (min. 12 threads)"
     echo "  Storage: 2.5\" SSD (min. 24 GiB free space)"
     echo ""
-    echo "- Ultimate system specs (maximum performance):"
-    echo "  RAM: 32 GB"
-    echo "  CPU: 16 cores (min. 24 threads)"
+    echo "- High-end system specs (high performance):"
+    echo "  RAM: 40 GiB + 8 GiB swap (required for ramdisk-based --target-dir)"
+    echo "  CPU: 8 cores (min. 16 threads)"
     echo "  Storage: NVMe SSD (min. 24 GiB free space)"
     echo ""
+    echo "System requirements (for 32 compression threads with a ramdisk-based target):"
+    echo ""
+    echo "- Ultimate system specs (maximum performance):"
+    echo "  RAM: 128+ GiB"
+    echo "  CPU: 24 cores (min. 48 threads)"
+    echo "  Storage: NVMe SSD (min. 24 GiB free space)"
+    echo ""
+    echo "Documentation (README):"
+    echo "  https://github.com/zencatalyst/ps2-archive-cleanser/blob/main/README.md"
     echo ""
     echo "Released under the GNU GPL, version 2 or later (at your option)."
     echo "Copyright (c) 2026 zencatalyst."
@@ -267,8 +400,9 @@ print_help() {
 
 print_version() {
     echo ""
-    echo "ps2_archive_cleanser.sh v1.0.0-2026-11-09"
+    echo "ps2_archive_cleanser.sh v2.5.9-2026-12-13"
     echo "Copyright (c) 2026, zencatalyst."
+    echo "Repository: https://github.com/zencatalyst/ps2-archive-cleanser"
     echo ""
     echo "This program is free software; you can redistribute it and/or modify"
     echo "it under the terms of the GNU General Public License as published by"
@@ -285,7 +419,125 @@ print_version() {
     echo ""
 }
 
-# Pre-scan for --help/-h or --version/-v
+USE_ENV_RAM_USAGE=0
+ENV_RAM_KB=$(( 3 * 1048576 ))
+
+parse_env_ram_usage_arg() {
+    local val="$1"
+    local num
+    if [[ "$val" =~ ^([1-9][0-9]{0,6})[mM]$ ]]; then
+        num="${BASH_REMATCH[1]}"
+        if (( num >= 128 && num <= 1048576 )); then
+            ENV_RAM_KB=$(( num * 1024 ))
+            return 0
+        fi
+    elif [[ "$val" =~ ^([1-9][0-9]{0,3})[gG]$ ]]; then
+        num="${BASH_REMATCH[1]}"
+        if (( num >= 1 && num <= 1024 )); then
+            ENV_RAM_KB=$(( num * 1048576 ))
+            return 0
+        fi
+    fi
+    echo "Error: Invalid value '$val' for '--env-ram-usage'. Expected an integer with 'm' (MiB) or 'g' (GiB) suffix between 128m and 1024g (e.g. 512m, 1g, 3g)."
+    echo "Use --help for usage information."
+    exit 1
+}
+
+print_ram_usage_guide() {
+    local border t t2 out_bufs z_kb z_h z_gib
+    local fd_kb fd_h fd_gib fr_kb fr_h fr_gib ff_kb ff_h ff_gib
+    local ud_kb ud_h ud_gib ur_kb ur_h ur_gib uf_kb uf_h uf_gib
+    local env_h env_gib t_lbl
+
+    env_h=$(( (ENV_RAM_KB * 100 + 524288) / 1048576 ))
+    printf -v env_gib "%d.%02d" $(( env_h / 100 )) $(( env_h % 100 ))
+    border="+---------+---------+------------------------+-----------------------------+"
+
+    echo ""
+    echo "ps2_archive_cleanser.sh - RAM Usage & Requirements Guide"
+    echo ""
+    echo "All memory values below are in binary GiB for worst-case 8.00 GiB DVD-9"
+    echo "processing with LZMA2 (-md=512m, -mx9, bt4)."
+    if [[ "$USE_ENV_RAM_USAGE" -eq 1 ]]; then
+        echo "Environment RAM usage: ${env_gib} GiB (custom; default is 3.00 GiB)."
+    else
+        echo "Environment RAM usage: ${env_gib} GiB (default; override with '--env-ram-usage')."
+    fi
+    echo ""
+    echo "Storage modes:"
+    echo "  - Disk:    Target and staging directories on SSD/HDD (+0.00 GiB staging)."
+    echo "  - +Ram:    Disk target with '--ramdisk-dir' (+8.00 GiB extracted files)."
+    echo "  - Full:    Target directory itself on tmpfs/ramfs (+16.00 GiB free RAM for"
+    echo "             extracted + new archive; +24.00 GiB total incl. 8.00 GiB input)."
+    echo ""
+    echo "$border"
+    echo "| Threads | 7z Peak |   Min Free RAM (GiB)   |     Min Usable RAM (GiB)    |"
+    echo "|  (-mmt) |  (GiB)  |  Disk / +Ram  /  Full  |  Disk   /  +Ram   /  Full   |"
+    echo "$border"
+
+    for (( t=4; t<=32; t+=2 )); do
+        t2=$(( t / 2 ))
+        out_bufs=$(( t2 + (t2 / 8) + 1 ))
+        z_kb=$(( t2 * 5248512 + out_bufs * 524800 ))
+
+        z_h=$(( (z_kb * 100 + 524288) / 1048576 ))
+        printf -v z_gib "%d.%02d" $(( z_h / 100 )) $(( z_h % 100 ))
+
+        fd_kb=$(( z_kb - 1048576 ))
+        fd_h=$(( (fd_kb * 100 + 524288) / 1048576 ))
+        printf -v fd_gib "%d.%02d" $(( fd_h / 100 )) $(( fd_h % 100 ))
+
+        fr_kb=$(( z_kb + 7 * 1048576 ))
+        fr_h=$(( (fr_kb * 100 + 524288) / 1048576 ))
+        printf -v fr_gib "%d.%02d" $(( fr_h / 100 )) $(( fr_h % 100 ))
+
+        ff_kb=$(( z_kb + 15 * 1048576 ))
+        ff_h=$(( (ff_kb * 100 + 524288) / 1048576 ))
+        printf -v ff_gib "%d.%02d" $(( ff_h / 100 )) $(( ff_h % 100 ))
+
+        ud_kb=$(( z_kb + ENV_RAM_KB ))
+        ud_h=$(( (ud_kb * 100 + 524288) / 1048576 ))
+        printf -v ud_gib "%d.%02d" $(( ud_h / 100 )) $(( ud_h % 100 ))
+
+        ur_kb=$(( z_kb + 8 * 1048576 + ENV_RAM_KB ))
+        ur_h=$(( (ur_kb * 100 + 524288) / 1048576 ))
+        printf -v ur_gib "%d.%02d" $(( ur_h / 100 )) $(( ur_h % 100 ))
+
+        uf_kb=$(( z_kb + 24 * 1048576 + ENV_RAM_KB ))
+        uf_h=$(( (uf_kb * 100 + 524288) / 1048576 ))
+        printf -v uf_gib "%d.%02d" $(( uf_h / 100 )) $(( uf_h % 100 ))
+
+        if [[ "$t" -eq 4 ]]; then
+            t_lbl="4 (def)"
+        else
+            printf -v t_lbl "  %2d   " "$t"
+        fi
+
+        printf "| %-7s | %7s | %5s / %5s / %6s | %7s / %7s / %7s |\n" \
+            "$t_lbl" "$z_gib" "$fd_gib" "$fr_gib" "$ff_gib" "$ud_gib" "$ur_gib" "$uf_gib"
+    done
+
+    echo "$border"
+    echo ""
+    echo "Notes:"
+    echo "  - 7z Peak:    Worst-case LZMA2 encoder RAM ceiling. The same budget is"
+    echo "                passed to '7z x' and '7z t' via '-mmemuse' so peak RAM"
+    echo "                stays deterministic across extraction, compression, and"
+    echo "                testing."
+    echo "  - Min Free:   Available RAM ('MemAvailable') required to launch when"
+    echo "                usable RAM meets the required threshold (7z Peak + staging"
+    echo "                RAM minus 1.00 GiB)."
+    echo "  - Min Usable: Kernel-reported usable system RAM ('MemTotal', excluding"
+    echo "                firmware/iGPU hardware reservation) required without"
+    echo "                warning: 7z Peak + staging RAM + ${env_gib} GiB env RAM."
+    echo "                Full ramdisk mode also recommends at least 8.00 GiB of"
+    echo "                swap. All valid even thread counts (4-32) produce"
+    echo "                bit-identical archives."
+    echo ""
+}
+
+# Pre-scan for --help/-h, --version/-v, or --ram-usage-guide
+show_ram_guide=0
 for arg in "$@"; do
     case "$arg" in
         --help|-h)
@@ -296,8 +548,35 @@ for arg in "$@"; do
             print_version
             exit 0
             ;;
+        --ram-usage-guide)
+            show_ram_guide=1
+            ;;
     esac
 done
+
+if [[ "$show_ram_guide" -eq 1 ]]; then
+    prescan_args=("$@")
+    for (( idx=0; idx<${#prescan_args[@]}; idx++ )); do
+        case "${prescan_args[idx]}" in
+            --env-ram-usage)
+                if (( idx + 1 >= ${#prescan_args[@]} )) || [[ -z "${prescan_args[idx+1]}" || "${prescan_args[idx+1]}" == -* ]]; then
+                    echo "Error: Option '--env-ram-usage' requires an argument (<128m..1024g>)."
+                    echo "Use --help for usage information."
+                    exit 1
+                fi
+                USE_ENV_RAM_USAGE=1
+                parse_env_ram_usage_arg "${prescan_args[idx+1]}"
+                idx=$((idx + 1))
+                ;;
+            --env-ram-usage=*)
+                USE_ENV_RAM_USAGE=1
+                parse_env_ram_usage_arg "${prescan_args[idx]#*=}"
+                ;;
+        esac
+    done
+    print_ram_usage_guide
+    exit 0
+fi
 
 NON_INTERACTIVE=0
 CLI_FORCE_WITH_RISKS=0
@@ -307,11 +586,22 @@ CLI_PARSED_EPOCH=0
 CLI_CUSTOM_TZ=""
 CLI_REDUMP_MODE=""
 CLI_OVERWRITE_MODE=""
-CLI_INTEGRITY_MODE=""
+CLI_OUTPUT_TEST_MODE=""
+CLI_INPUT_TEST_MODE=""
+VALIDATE_ONLY=0
 CLI_DISPLAY_HASH="SHA-1"
 CLI_DISPLAY_HASH_SET=0
+USE_TARGET_DIR=0
+CLI_TARGET_DIR=""
+TARGET_DIR=""
+target_dev_id=""
+TARGET_ON_RAMDISK=0
 USE_RAMDISK=0
 RAMDISK_DIR=""
+ramdisk_dev_id=""
+SAME_RAMDISK_MOUNT=0
+USE_COMPRESSION_THREADS=0
+COMPRESSION_THREADS=4
 used_option_flags=()
 
 parse_display_hash_arg() {
@@ -332,6 +622,16 @@ parse_display_hash_arg() {
             exit 1
             ;;
     esac
+}
+
+parse_compression_threads_arg() {
+    local val="$1"
+    if [[ ! "$val" =~ ^[1-9][0-9]?$ ]] || (( val < 4 || val > 32 || val % 2 != 0 )); then
+        echo "Error: Invalid value '$val' for '--compression-threads'. Expected an even integer between 4 and 32 (e.g. 4, 6, 8, ..., 32)."
+        echo "Use --help for usage information."
+        exit 1
+    fi
+    COMPRESSION_THREADS="$val"
 }
 
 while [[ $# -gt 0 ]]; do
@@ -411,21 +711,44 @@ while [[ $# -gt 0 ]]; do
             used_option_flags+=("$1")
             shift
             ;;
-        --integrity-test)
-            if [[ "$CLI_INTEGRITY_MODE" == "disable" ]]; then
-                echo "Error: Cannot specify both '--integrity-test' and '--no-integrity-test'."
+        --output-archives-test)
+            if [[ "$CLI_OUTPUT_TEST_MODE" == "disable" ]]; then
+                echo "Error: Cannot specify both '--output-archives-test' and '--no-output-archives-test'."
                 exit 1
             fi
-            CLI_INTEGRITY_MODE="enable"
+            CLI_OUTPUT_TEST_MODE="enable"
             used_option_flags+=("$1")
             shift
             ;;
-        --no-integrity-test)
-            if [[ "$CLI_INTEGRITY_MODE" == "enable" ]]; then
-                echo "Error: Cannot specify both '--integrity-test' and '--no-integrity-test'."
+        --no-output-archives-test)
+            if [[ "$CLI_OUTPUT_TEST_MODE" == "enable" ]]; then
+                echo "Error: Cannot specify both '--output-archives-test' and '--no-output-archives-test'."
                 exit 1
             fi
-            CLI_INTEGRITY_MODE="disable"
+            CLI_OUTPUT_TEST_MODE="disable"
+            used_option_flags+=("$1")
+            shift
+            ;;
+        --input-archives-test)
+            if [[ "$CLI_INPUT_TEST_MODE" == "disable" ]]; then
+                echo "Error: Cannot specify both '--input-archives-test' and '--no-input-archives-test'."
+                exit 1
+            fi
+            CLI_INPUT_TEST_MODE="enable"
+            used_option_flags+=("$1")
+            shift
+            ;;
+        --no-input-archives-test)
+            if [[ "$CLI_INPUT_TEST_MODE" == "enable" ]]; then
+                echo "Error: Cannot specify both '--input-archives-test' and '--no-input-archives-test'."
+                exit 1
+            fi
+            CLI_INPUT_TEST_MODE="disable"
+            used_option_flags+=("$1")
+            shift
+            ;;
+        --validate-only)
+            VALIDATE_ONLY=1
             used_option_flags+=("$1")
             shift
             ;;
@@ -446,6 +769,26 @@ while [[ $# -gt 0 ]]; do
             parse_display_hash_arg "${1#*=}"
             shift
             ;;
+        -d|--target-dir)
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                echo "Error: Option '$1' requires an argument (<DIR>)."
+                echo "Use --help for usage information."
+                exit 1
+            fi
+            USE_TARGET_DIR=1
+            CLI_TARGET_DIR="$2"
+            shift 2
+            ;;
+        --target-dir=*)
+            CLI_TARGET_DIR="${1#*=}"
+            if [[ -z "$CLI_TARGET_DIR" ]]; then
+                echo "Error: Option '--target-dir' requires a non-empty argument (<DIR>)."
+                echo "Use --help for usage information."
+                exit 1
+            fi
+            USE_TARGET_DIR=1
+            shift
+            ;;
         --ramdisk-dir)
             if [[ $# -lt 2 || "$2" == -* ]]; then
                 echo "Error: Option '--ramdisk-dir' requires an argument (<DIR>)."
@@ -464,6 +807,36 @@ while [[ $# -gt 0 ]]; do
                 exit 1
             fi
             USE_RAMDISK=1
+            shift
+            ;;
+        --compression-threads)
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                echo "Error: Option '--compression-threads' requires an argument (<4..32, even>)."
+                echo "Use --help for usage information."
+                exit 1
+            fi
+            USE_COMPRESSION_THREADS=1
+            parse_compression_threads_arg "$2"
+            shift 2
+            ;;
+        --compression-threads=*)
+            USE_COMPRESSION_THREADS=1
+            parse_compression_threads_arg "${1#*=}"
+            shift
+            ;;
+        --env-ram-usage)
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                echo "Error: Option '--env-ram-usage' requires an argument (<128m..1024g>)."
+                echo "Use --help for usage information."
+                exit 1
+            fi
+            USE_ENV_RAM_USAGE=1
+            parse_env_ram_usage_arg "$2"
+            shift 2
+            ;;
+        --env-ram-usage=*)
+            USE_ENV_RAM_USAGE=1
+            parse_env_ram_usage_arg "${1#*=}"
             shift
             ;;
         *)
@@ -503,6 +876,43 @@ if [[ "$CLI_TIMESTAMP_MODE" == "custom" ]]; then
     CLI_CUSTOM_TZ="$VALIDATED_TZ"
 fi
 
+# Validate target directory path, resolve symlinks, reject '/', and check permissions
+if [[ "$USE_TARGET_DIR" -eq 1 ]]; then
+    if [[ ! -e "$CLI_TARGET_DIR" ]]; then
+        echo "Error: Target directory \"$CLI_TARGET_DIR\" does not exist."
+        exit 1
+    fi
+    if [[ ! -d "$CLI_TARGET_DIR" ]]; then
+        echo "Error: Target path \"$CLI_TARGET_DIR\" is not a directory."
+        exit 1
+    fi
+    if [[ ! -x "$CLI_TARGET_DIR" ]]; then
+        echo "Error: Target directory \"$CLI_TARGET_DIR\" is not accessible (permission denied)."
+        exit 1
+    fi
+    TARGET_DIR=$(cd -P -- "$CLI_TARGET_DIR" >/dev/null && pwd)
+else
+    TARGET_DIR=$(pwd -P)
+fi
+
+if [[ "$TARGET_DIR" == "/" ]]; then
+    echo "Error: Refusing to use the filesystem root directory (\"/\") as the target directory."
+    exit 1
+fi
+
+if [[ ! -r "$TARGET_DIR" || ! -w "$TARGET_DIR" || ! -x "$TARGET_DIR" ]]; then
+    echo "Error: Target directory \"$TARGET_DIR\" is not readable and writable (permission denied)."
+    exit 1
+fi
+
+target_fstype=$(stat -f -c %T "$TARGET_DIR" 2>/dev/null || true)
+target_df_type=$({ df -P -T "$TARGET_DIR" | awk 'NR==2 {print $2}'; } 2>/dev/null || true)
+if [[ "${target_fstype,,}" == "tmpfs" || "${target_fstype,,}" == "ramfs" || \
+      "${target_df_type,,}" == "tmpfs" || "${target_df_type,,}" == "ramfs" ]]; then
+    TARGET_ON_RAMDISK=1
+fi
+target_dev_id=$(stat -L -c %d "$TARGET_DIR" 2>/dev/null || true)
+
 # Validate --ramdisk-dir path, permissions, and tmpfs/ramfs filesystem backing up front
 if [[ "$USE_RAMDISK" -eq 1 ]]; then
     if [[ ! -e "$RAMDISK_DIR" ]]; then
@@ -518,26 +928,109 @@ if [[ "$USE_RAMDISK" -eq 1 ]]; then
         exit 1
     fi
     ramdisk_fstype=$(stat -f -c %T "$RAMDISK_DIR" 2>/dev/null || true)
-    ramdisk_df_type=$(df -P -T "$RAMDISK_DIR" 2>/dev/null | awk 'NR==2 {print $2}' || true)
+    ramdisk_df_type=$({ df -P -T "$RAMDISK_DIR" | awk 'NR==2 {print $2}'; } 2>/dev/null || true)
     if [[ "${ramdisk_fstype,,}" != "tmpfs" && "${ramdisk_fstype,,}" != "ramfs" && \
           "${ramdisk_df_type,,}" != "tmpfs" && "${ramdisk_df_type,,}" != "ramfs" ]]; then
         echo "Error: Directory \"$RAMDISK_DIR\" is not backed by a ramdisk (tmpfs or ramfs) filesystem (detected: ${ramdisk_fstype:-unknown})."
         exit 1
     fi
-    RAMDISK_DIR=$(cd "$RAMDISK_DIR" && pwd)
+    RAMDISK_DIR=$(cd -P -- "$RAMDISK_DIR" >/dev/null && pwd)
+    ramdisk_dev_id=$(stat -L -c %d "$RAMDISK_DIR" 2>/dev/null || true)
+
+    if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
+        if [[ ( -n "$target_dev_id" && -n "$ramdisk_dev_id" && "$target_dev_id" == "$ramdisk_dev_id" ) || \
+              "$TARGET_DIR" == "$RAMDISK_DIR" ]]; then
+            SAME_RAMDISK_MOUNT=1
+        fi
+    fi
 fi
 
 echo ""
-echo "ps2_archive_cleanser.sh (v1.0.0-2026-11-09 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment."
+echo "ps2_archive_cleanser.sh (v2.5.9-2026-12-13 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment."
 echo ""
 
 # ==============================================================================
-# Pre-flight System RAM & Disk Space Checks
+# Required Dependencies Check
 # ==============================================================================
-mem_total_kb=0
-mem_avail_kb=0
+missing_deps=()
+for cmd in 7z bchunk rhash awk; do
+    if ! command -v "$cmd" &> /dev/null; then
+        missing_deps+=("$cmd")
+    fi
+done
+
+if [[ "${#missing_deps[@]}" -gt 0 ]]; then
+    if [[ "${#missing_deps[@]}" -eq 1 ]]; then
+        echo "Error: The following required command was not found:"
+    else
+        echo "Error: The following required commands were not found:"
+    fi
+    for cmd in "${missing_deps[@]}"; do
+        case "$cmd" in
+            7z)  echo "  - 7z (package: 7zip)" ;;
+            awk) echo "  - awk (package: gawk or mawk)" ;;
+            *)   echo "  - $cmd" ;;
+        esac
+    done
+    if [[ "${#missing_deps[@]}" -eq 1 ]]; then
+        echo "Please install it before launching the ps2_archive_cleanser.sh script."
+    else
+        echo "Please install them before launching the ps2_archive_cleanser.sh script."
+    fi
+    exit 1
+fi
+
+# ==============================================================================
+# Environment Configuration, Memory Budget & Early Notices
+# ==============================================================================
+GAMES_DIR="$TARGET_DIR/PS2-Games"
+SKIPPED_DIR="$TARGET_DIR/Skipped-PS2-Game-Archives"
+if [[ "$USE_RAMDISK" -eq 1 ]]; then
+    EXTRACTED_ROOT_DIR="$RAMDISK_DIR/temporary-extracted-archives"
+else
+    EXTRACTED_ROOT_DIR="$TARGET_DIR/temporary-extracted-archives"
+fi
+PROCESSED_ROOT_DIR="$TARGET_DIR/temporary-processed-archives"
+
+# Compute exact worst-case 7-Zip LZMA2 (-md=512m, -mx9, bt4) memory ceiling in KiB:
+#   t2 = threads / 2 block coders; out_bufs = t2 + floor(t2 / 8) + 1
+#   Fixed per coder = 5,125.5 MiB (5,248,512 KiB); per outBuf = 512.5 MiB (524,800 KiB)
+lzma2_coders=$(( COMPRESSION_THREADS / 2 ))
+lzma2_out_bufs=$(( lzma2_coders + (lzma2_coders / 8) + 1 ))
+SEVENZ_RAM_KB=$(( lzma2_coders * 5248512 + lzma2_out_bufs * 524800 ))
+# Static decompression memory budget passed to 7z x / 7z t (matches 7z a worst-case budget)
+SEVENZ_MEMUSE_MIB=$(( SEVENZ_RAM_KB / 1024 ))
+
+sevenz_ram_hundredths=$(( (SEVENZ_RAM_KB * 100 + 524288) / 1048576 ))
+printf -v sevenz_ram_gib "%d.%02d" $(( sevenz_ram_hundredths / 100 )) $(( sevenz_ram_hundredths % 100 ))
+
+# Extra RAM required by staging mode:
+#   Disk target:         0 GiB extra free /  0 GiB extra total
+#   Disk + --ramdisk:    8 GiB extra free /  8 GiB extra total (extracted files)
+#   Ramdisk target:     16 GiB extra free / 24 GiB extra total (+8 GiB input already on tmpfs)
+if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
+    extra_free_kb=$(( 16 * 1048576 ))
+    extra_total_kb=$(( 24 * 1048576 ))
+    ram_mode_desc="with a ramdisk-backed target directory"
+    ram_mode_short="for a ramdisk-backed target directory"
+    ram_mode_free_desc="when the target directory is on a ramdisk"
+elif [[ "$USE_RAMDISK" -eq 1 ]]; then
+    extra_free_kb=$(( 8 * 1048576 ))
+    extra_total_kb=$(( 8 * 1048576 ))
+    ram_mode_desc="with --ramdisk-dir"
+    ram_mode_short="for --ramdisk-dir"
+    ram_mode_free_desc="with '--ramdisk-dir'"
+else
+    extra_free_kb=0
+    extra_total_kb=0
+    ram_mode_desc=""
+    ram_mode_short=""
+    ram_mode_free_desc=""
+fi
 
 # Read /proc/meminfo directly using pure Bash
+mem_total_kb=0
+mem_avail_kb=0
 if [[ -f /proc/meminfo ]]; then
     while read -r key val _; do
         case "$key" in
@@ -550,186 +1043,201 @@ if [[ -f /proc/meminfo ]]; then
     done < /proc/meminfo
 fi
 
-# 15,000,000 KiB (~14.3 GiB / 15.36 GB) accounts for hardware-reserved RAM on 16 GB systems
-THRESHOLD_16GB_KB=15000000
-# 23,000,000 KiB (~21.93 GiB / 23.55 GB) accounts for hardware-reserved RAM on 24 GB systems
-THRESHOLD_24GB_KB=23000000
-# 10 GiB = 10 * 1024 * 1024 KiB = 10,485,760 KiB
-THRESHOLD_10GIB_KB=10485760
-# 18.5 GiB = 18.5 * 1024 * 1024 KiB = 19,398,656 KiB
-THRESHOLD_18_5GIB_KB=19398656
+total_hundredths=$(( (mem_total_kb * 100 + 524288) / 1048576 ))
+printf -v total_gib "%d.%02d" $(( total_hundredths / 100 )) $(( total_hundredths % 100 ))
 
+gib_int=$(( mem_avail_kb / 1048576 ))
+gib_dec=$(( (mem_avail_kb % 1048576) * 100 / 1048576 ))
+printf -v avail_gib "%d.%02d" "$gib_int" "$gib_dec"
+
+env_ram_hundredths=$(( (ENV_RAM_KB * 100 + 524288) / 1048576 ))
+printf -v env_ram_gib "%d.%02d" $(( env_ram_hundredths / 100 )) $(( env_ram_hundredths % 100 ))
+
+# Hard reject if user explicitly specifies --env-ram-usage >= detected usable RAM (MemTotal)
+if [[ "$USE_ENV_RAM_USAGE" -eq 1 && "$mem_total_kb" -gt 0 && "$ENV_RAM_KB" -ge "$mem_total_kb" ]]; then
+    echo "Error: Specified --env-ram-usage (${env_ram_gib} GiB) must be less than detected usable system RAM (${total_gib} GiB)."
+    echo "Please specify an environment RAM usage below ${total_gib} GiB."
+    exit 1
+fi
+
+# Free RAM floor = (7z worst-case RAM + extra staging RAM) - 1.00 GiB
+MIN_FREE_RAM_KB=$(( SEVENZ_RAM_KB + extra_free_kb - 1048576 ))
+min_free_hundredths=$(( (MIN_FREE_RAM_KB * 100 + 524288) / 1048576 ))
+printf -v min_free_gib "%d.%02d" $(( min_free_hundredths / 100 )) $(( min_free_hundredths % 100 ))
+
+# Minimum usable system RAM (MemTotal) = peak workload RAM + environment RAM (default: 3.00 GiB)
+peak_total_ram_kb=$(( SEVENZ_RAM_KB + extra_total_kb ))
+peak_total_hundredths=$(( (peak_total_ram_kb * 100 + 524288) / 1048576 ))
+printf -v peak_total_gib "%d.%02d" $(( peak_total_hundredths / 100 )) $(( peak_total_hundredths % 100 ))
+
+MIN_USABLE_RAM_KB=$(( peak_total_ram_kb + ENV_RAM_KB ))
+min_usable_hundredths=$(( (MIN_USABLE_RAM_KB * 100 + 524288) / 1048576 ))
+printf -v min_usable_gib "%d.%02d" $(( min_usable_hundredths / 100 )) $(( min_usable_hundredths % 100 ))
+
+if [[ "$USE_TARGET_DIR" -eq 1 ]]; then
+    echo "-> Target directory: \"$TARGET_DIR\""
+fi
 if [[ "$USE_RAMDISK" -eq 1 ]]; then
-    if [[ "$mem_total_kb" -lt "$THRESHOLD_24GB_KB" ]]; then
-        echo "⚠️  WARNING: System RAM detected is less than 24 GB."
-        echo "Running ps2_archive_cleanser.sh with --ramdisk-dir on systems with less than 24 GB of RAM can lead to out-of-memory errors and system crashes."
-        if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
-            if [[ "$CLI_FORCE_WITH_RISKS" -eq 1 ]]; then
-                echo "-> Non-interactive mode (--force-with-risks): Proceeding at user's risk..."
-            else
-                echo "Error: Non-interactive mode aborted due to low system RAM (< 24 GB for --ramdisk-dir). Pass '--force-with-risks' with '-y' to override."
-                exit 1
-            fi
+    echo "-> Ramdisk extraction staging enabled: \"$EXTRACTED_ROOT_DIR\""
+fi
+if [[ "$USE_COMPRESSION_THREADS" -eq 1 ]]; then
+    echo "-> Compression threads: $COMPRESSION_THREADS (worst-case 7z RAM: ~${sevenz_ram_gib} GiB; decompression memory limit: ${SEVENZ_MEMUSE_MIB} MiB)"
+fi
+if [[ "$USE_ENV_RAM_USAGE" -eq 1 ]]; then
+    echo "-> Environment RAM usage: ${env_ram_gib} GiB (required usable RAM: ${min_usable_gib} GiB)"
+fi
+if [[ "$COMPRESSION_THREADS" -gt 4 ]]; then
+    echo "⚠️  WARNING: Using $COMPRESSION_THREADS compression threads increases worst-case 7z RAM usage to ~${sevenz_ram_gib} GiB (compared to ~11.51 GiB at the default 4 threads)."
+fi
+
+cpu_threads=$( (unset OMP_NUM_THREADS OMP_THREAD_LIMIT; nproc) 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true )
+if [[ "$COMPRESSION_THREADS" -gt 4 && "$cpu_threads" =~ ^[1-9][0-9]*$ && "$COMPRESSION_THREADS" -gt "$cpu_threads" ]]; then
+    echo "⚠️  WARNING: Requested --compression-threads ($COMPRESSION_THREADS) exceeds detected CPU threads ($cpu_threads)."
+    echo "Using more compression threads than available CPU threads allocates extra RAM (~${sevenz_ram_gib} GiB) without speeding up compression."
+fi
+
+if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
+    if [[ "$USE_RAMDISK" -eq 1 ]]; then
+        if [[ "$SAME_RAMDISK_MOUNT" -eq 1 ]]; then
+            echo "⚠️  WARNING: Target directory (\"$TARGET_DIR\") and ramdisk directory (\"$RAMDISK_DIR\") are on the same ramdisk mount (tmpfs/ramfs)."
+            echo "Using --ramdisk-dir when the target directory is already on the same tmpfs/ramfs provides no storage benefit."
         else
-            read -r -p "Do you want to proceed anyway? (y/N) [default: N]: " ram_confirm || abort_on_eof
-            case "$ram_confirm" in
-                [yY][eE][sS]|[yY])
-                    echo "-> Proceeding at user's risk..."
-                    ;;
-                *)
-                    echo "Operation aborted by user."
-                    exit 0
-                    ;;
-            esac
+            echo "⚠️  WARNING: Target directory (\"$TARGET_DIR\") is already on a ramdisk (tmpfs/ramfs) while --ramdisk-dir is also enabled."
         fi
     else
-        # 24+ GB RAM System with --ramdisk-dir: Ensure at least 18.5 GiB of available RAM
-        if [[ "$mem_avail_kb" -lt "$THRESHOLD_18_5GIB_KB" ]]; then
-            gib_int=$(( mem_avail_kb / 1048576 ))
-            gib_dec=$(( (mem_avail_kb % 1048576) * 100 / 1048576 ))
-            printf -v avail_gib "%d.%02d" "$gib_int" "$gib_dec"
-
-            echo "Error: At least 18.5 GiB of free RAM must be available to launch this script with '--ramdisk-dir'."
-            echo "Current available RAM: ${avail_gib} GiB."
-            echo "Please free up memory by closing apps."
-            exit 1
-        fi
+        echo "⚠️  WARNING: Target directory (\"$TARGET_DIR\") is backed by a ramdisk (tmpfs/ramfs)."
     fi
-else
-    if [[ "$mem_total_kb" -lt "$THRESHOLD_16GB_KB" ]]; then
-        echo "⚠️  WARNING: System RAM detected is less than 16 GB."
-        echo "Running ps2_archive_cleanser.sh on systems with less than 16 GB of RAM can lead to out-of-memory errors and system crashes."
-        if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
-            if [[ "$CLI_FORCE_WITH_RISKS" -eq 1 ]]; then
-                echo "-> Non-interactive mode (--force-with-risks): Proceeding at user's risk..."
-            else
-                echo "Error: Non-interactive mode aborted due to low system RAM (< 16 GB). Pass '--force-with-risks' with '-y' to override."
-                exit 1
-            fi
+    echo "Input, extracted, and newly created archives will all reside in RAM simultaneously (worst-case ~${peak_total_gib} GiB workload RAM for a single 8 GiB archive at $COMPRESSION_THREADS threads; at least ${min_usable_gib} GiB usable RAM + 8 GiB swap recommended with ${env_ram_gib} GiB env RAM)."
+fi
+
+# ==============================================================================
+# Pre-flight System CPU, RAM & Disk Space Checks
+# ==============================================================================
+if [[ "$cpu_threads" =~ ^[1-9][0-9]*$ && "$cpu_threads" -lt 4 ]]; then
+    echo "⚠️  WARNING: Detected CPU thread count is ${cpu_threads} (less than the recommended minimum of 4 threads)."
+    echo "Running ps2_archive_cleanser.sh on a CPU with fewer than 4 threads causes LZMA2 compression threads to compete for CPU time and reduces performance."
+    if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+        if [[ "$CLI_FORCE_WITH_RISKS" -eq 1 ]]; then
+            echo "-> Non-interactive mode (--force-with-risks): Proceeding at user's risk..."
         else
-            read -r -p "Do you want to proceed anyway? (y/N) [default: N]: " ram_confirm || abort_on_eof
-            case "$ram_confirm" in
-                [yY][eE][sS]|[yY])
-                    echo "-> Proceeding at user's risk..."
-                    ;;
-                *)
-                    echo "Operation aborted by user."
-                    exit 0
-                    ;;
-            esac
+            echo "Error: Non-interactive mode aborted due to low CPU thread count (< 4 threads). Pass '--force-with-risks' with '-y' to override."
+            exit 1
         fi
     else
-        # 16+ GB RAM System: Ensure at least 10 GiB of available RAM
-        if [[ "$mem_avail_kb" -lt "$THRESHOLD_10GIB_KB" ]]; then
-            # Pure Bash fixed-point arithmetic for 2 decimal places (no subshells or external tools)
-            gib_int=$(( mem_avail_kb / 1048576 ))
-            gib_dec=$(( (mem_avail_kb % 1048576) * 100 / 1048576 ))
-            printf -v avail_gib "%d.%02d" "$gib_int" "$gib_dec"
-
-            echo "Error: At least 10 GiB of free RAM must be available to launch this script."
-            echo "Current available RAM: ${avail_gib} GiB."
-            echo "Please free up memory by closing apps."
-            exit 1
+        if ask_yn "Do you want to proceed anyway? (y/N) [default: N]: " n; then
+            echo "-> Proceeding at user's risk..."
+        else
+            echo "Operation aborted by user."
+            exit 0
         fi
     fi
 fi
 
-# ==============================================================================
-# Environment Configuration & Prerequisites
-# ==============================================================================
-TARGET_DIR="$PWD"
-GAMES_DIR="$TARGET_DIR/PS2-Games"
-SKIPPED_DIR="$TARGET_DIR/Skipped-PS2-Game-Archives"
-if [[ "$USE_RAMDISK" -eq 1 ]]; then
-    EXTRACTED_ROOT_DIR="$RAMDISK_DIR/temporary-extracted-archives"
+if [[ "$mem_total_kb" -lt "$MIN_USABLE_RAM_KB" ]]; then
+    echo "⚠️  WARNING: Usable system RAM detected (${total_gib} GiB) is less than the required ${min_usable_gib} GiB (current available RAM: ${avail_gib} GiB)."
+    if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
+        echo "Running ps2_archive_cleanser.sh ${ram_mode_desc} with ${COMPRESSION_THREADS} compression threads and ${env_ram_gib} GiB environment RAM on systems with less than ${min_usable_gib} GiB of usable RAM (+ 8 GiB swap) can lead to out-of-memory errors and system crashes."
+    elif [[ -n "$ram_mode_desc" ]]; then
+        echo "Running ps2_archive_cleanser.sh ${ram_mode_desc} with ${COMPRESSION_THREADS} compression threads and ${env_ram_gib} GiB environment RAM on systems with less than ${min_usable_gib} GiB of usable RAM can lead to out-of-memory errors and system crashes."
+    else
+        echo "Running ps2_archive_cleanser.sh with ${COMPRESSION_THREADS} compression threads and ${env_ram_gib} GiB environment RAM on systems with less than ${min_usable_gib} GiB of usable RAM can lead to out-of-memory errors and system crashes."
+    fi
+    if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+        if [[ "$CLI_FORCE_WITH_RISKS" -eq 1 ]]; then
+            echo "-> Non-interactive mode (--force-with-risks): Proceeding at user's risk..."
+        else
+            if [[ -n "$ram_mode_short" ]]; then
+                echo "Error: Non-interactive mode aborted due to low usable system RAM (< ${min_usable_gib} GiB ${ram_mode_short} at ${COMPRESSION_THREADS} threads with ${env_ram_gib} GiB env RAM). Pass '--force-with-risks' with '-y' to override."
+            else
+                echo "Error: Non-interactive mode aborted due to low usable system RAM (< ${min_usable_gib} GiB at ${COMPRESSION_THREADS} threads with ${env_ram_gib} GiB env RAM). Pass '--force-with-risks' with '-y' to override."
+            fi
+            exit 1
+        fi
+    else
+        if ask_yn "Do you want to proceed anyway? (y/N) [default: N]: " n; then
+            echo "-> Proceeding at user's risk..."
+        else
+            echo "Operation aborted by user."
+            exit 0
+        fi
+    fi
 else
-    EXTRACTED_ROOT_DIR="$TARGET_DIR/temporary-extracted-archives"
+    # Sufficient usable RAM: Ensure at least MIN_FREE_RAM_KB of available RAM
+    if [[ "$mem_avail_kb" -lt "$MIN_FREE_RAM_KB" ]]; then
+        if [[ -n "$ram_mode_free_desc" ]]; then
+            echo "Error: At least ${min_free_gib} GiB of free RAM must be available to launch this script ${ram_mode_free_desc} with ${COMPRESSION_THREADS} compression threads."
+        else
+            echo "Error: At least ${min_free_gib} GiB of free RAM must be available to launch this script with ${COMPRESSION_THREADS} compression threads."
+        fi
+        echo "Current available RAM: ${avail_gib} GiB."
+        echo "Please free up memory by closing apps."
+        exit 1
+    fi
 fi
-PROCESSED_ROOT_DIR="$TARGET_DIR/temporary-processed-archives"
 
-# Ensure at least 24 GiB (25,165,824 KiB) of free disk space in TARGET_DIR
+# Ensure at least 24 GiB (25,165,824 KiB) of free space in TARGET_DIR
 THRESHOLD_24GIB_KB=25165824
-disk_avail_kb=$(df -P -k "$TARGET_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+disk_avail_kb=$(df -P -k "$TARGET_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)
 
-if [[ -n "$disk_avail_kb" && "$disk_avail_kb" -gt 0 && "$disk_avail_kb" -lt "$THRESHOLD_24GIB_KB" ]]; then
+if [[ "$disk_avail_kb" =~ ^[0-9]+$ && "$disk_avail_kb" -lt "$THRESHOLD_24GIB_KB" ]]; then
     disk_gib_int=$(( disk_avail_kb / 1048576 ))
     disk_gib_dec=$(( (disk_avail_kb % 1048576) * 100 / 1048576 ))
     printf -v avail_disk_gib "%d.%02d" "$disk_gib_int" "$disk_gib_dec"
 
-    echo "⚠️  WARNING: Free disk space in \"$TARGET_DIR\" is ${avail_disk_gib} GiB (less than the recommended 24.00 GiB)."
+    if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
+        echo "⚠️  WARNING: Free ramdisk space in target directory \"$TARGET_DIR\" is ${avail_disk_gib} GiB (less than the recommended 24.00 GiB)."
+    else
+        echo "⚠️  WARNING: Free disk space in \"$TARGET_DIR\" is ${avail_disk_gib} GiB (less than the recommended 24.00 GiB)."
+    fi
     echo "Extracting and recompressing large DVD-9 ISOs may fail if storage runs out."
     if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
         if [[ "$CLI_FORCE_WITH_RISKS" -eq 1 ]]; then
             echo "-> Non-interactive mode (--force-with-risks): Proceeding at user's risk..."
         else
-            echo "Error: Non-interactive mode aborted due to low free disk space (< 24.00 GiB). Pass '--force-with-risks' with '-y' to override."
+            if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
+                echo "Error: Non-interactive mode aborted due to low free ramdisk space in target directory (< 24.00 GiB). Pass '--force-with-risks' with '-y' to override."
+            else
+                echo "Error: Non-interactive mode aborted due to low free disk space (< 24.00 GiB). Pass '--force-with-risks' with '-y' to override."
+            fi
             exit 1
         fi
     else
-        read -r -p "Do you want to proceed anyway? (y/N) [default: N]: " disk_confirm || abort_on_eof
-        case "$disk_confirm" in
-            [yY][eE][sS]|[yY])
-                echo "-> Proceeding at user's risk..."
-                ;;
-            *)
-                echo "Operation aborted by user."
-                exit 0
-                ;;
-        esac
+        if ask_yn "Do you want to proceed anyway? (y/N) [default: N]: " n; then
+            echo "-> Proceeding at user's risk..."
+        else
+            echo "Operation aborted by user."
+            exit 0
+        fi
     fi
 fi
 
-# When --ramdisk-dir is active, ensure at least 9.00 GiB (9,437,184 KiB) of free space in RAMDISK_DIR
-THRESHOLD_9GIB_KB=9437184
-if [[ "$USE_RAMDISK" -eq 1 ]]; then
-    ramdisk_avail_kb=$(df -P -k "$RAMDISK_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
-    if [[ -n "$ramdisk_avail_kb" && "$ramdisk_avail_kb" -gt 0 && "$ramdisk_avail_kb" -lt "$THRESHOLD_9GIB_KB" ]]; then
+# When --ramdisk-dir is active on a separate mount, ensure at least 8.50 GiB (8,912,896 KiB) of free space in RAMDISK_DIR
+THRESHOLD_8_5GIB_KB=8912896
+if [[ "$USE_RAMDISK" -eq 1 && "$SAME_RAMDISK_MOUNT" -eq 0 ]]; then
+    ramdisk_avail_kb=$(df -P -k "$RAMDISK_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)
+    if [[ "$ramdisk_avail_kb" =~ ^[0-9]+$ && "$ramdisk_avail_kb" -lt "$THRESHOLD_8_5GIB_KB" ]]; then
         ramdisk_gib_int=$(( ramdisk_avail_kb / 1048576 ))
         ramdisk_gib_dec=$(( (ramdisk_avail_kb % 1048576) * 100 / 1048576 ))
         printf -v avail_ramdisk_gib "%d.%02d" "$ramdisk_gib_int" "$ramdisk_gib_dec"
 
-        echo "⚠️  WARNING: Free ramdisk space in \"$RAMDISK_DIR\" is ${avail_ramdisk_gib} GiB (less than the recommended 9.00 GiB)."
+        echo "⚠️  WARNING: Free ramdisk space in \"$RAMDISK_DIR\" is ${avail_ramdisk_gib} GiB (less than the recommended 8.50 GiB)."
         echo "Extracting and recompressing large DVD-9 ISOs may fail if ramdisk runs out."
         if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
             if [[ "$CLI_FORCE_WITH_RISKS" -eq 1 ]]; then
                 echo "-> Non-interactive mode (--force-with-risks): Proceeding at user's risk..."
             else
-                echo "Error: Non-interactive mode aborted due to low free ramdisk space (< 9.00 GiB). Pass '--force-with-risks' with '-y' to override."
+                echo "Error: Non-interactive mode aborted due to low free ramdisk space (< 8.50 GiB). Pass '--force-with-risks' with '-y' to override."
                 exit 1
             fi
         else
-            read -r -p "Do you want to proceed anyway? (y/N) [default: N]: " ramdisk_confirm || abort_on_eof
-            case "$ramdisk_confirm" in
-                [yY][eE][sS]|[yY])
-                    echo "-> Proceeding at user's risk..."
-                    ;;
-                *)
-                    echo "Operation aborted by user."
-                    exit 0
-                    ;;
-            esac
+            if ask_yn "Do you want to proceed anyway? (y/N) [default: N]: " n; then
+                echo "-> Proceeding at user's risk..."
+            else
+                echo "Operation aborted by user."
+                exit 0
+            fi
         fi
     fi
-    echo "-> Ramdisk extraction staging enabled: \"$EXTRACTED_ROOT_DIR\""
-fi
-
-# Ensure required utilities are installed
-if ! command -v 7z &> /dev/null; then
-    echo "Error: '7z' command not found."
-    echo "Please install it before launching the ps2_archive_cleanser.sh script."
-    exit 1
-fi
-
-if ! command -v bchunk &> /dev/null; then
-    echo "Error: 'bchunk' command not found."
-    echo "Please install it before launching the ps2_archive_cleanser.sh script."
-    exit 1
-fi
-
-if ! command -v rhash &> /dev/null; then
-    echo "Error: 'rhash' command not found."
-    echo "Please install it before launching the ps2_archive_cleanser.sh script."
-    exit 1
 fi
 
 # ==============================================================================
@@ -924,26 +1432,40 @@ format_tz_date() {
 
 # Helper function to check memory usage using pure Bash and trigger guard if >= 99%
 check_memory_safety() {
-    local key val m_total=0 m_avail=0 pct_used
+    local key val m_total=0 m_avail=0 seen_total=0 seen_avail=0
     if [[ -f /proc/meminfo ]]; then
         while read -r key val _; do
             case "$key" in
-                MemTotal:) m_total="$val" ;;
-                MemAvailable:) m_avail="$val" ;;
+                MemTotal:)
+                    m_total="$val"
+                    seen_total=1
+                    ;;
+                MemAvailable:)
+                    m_avail="$val"
+                    seen_avail=1
+                    ;;
             esac
-            if [[ "$m_total" -gt 0 && "$m_avail" -gt 0 ]]; then
+            if [[ "$seen_total" -eq 1 && "$seen_avail" -eq 1 ]]; then
                 break
             fi
         done < /proc/meminfo
     fi
 
-    if [[ "$m_total" -gt 0 && "$m_avail" -gt 0 ]]; then
-        pct_used=$(( 100 - (m_avail * 100 / m_total) ))
-        if [[ "$pct_used" -ge 99 ]]; then
-            return 1 # Memory limit exceeded
+    if [[ "$seen_total" -eq 1 && "$seen_avail" -eq 1 && "$m_total" -gt 0 ]]; then
+        if (( m_avail * 100 <= m_total )); then
+            return 1 # Memory limit exceeded (>= 99% used)
         fi
     fi
     return 0
+}
+
+# Helper function to flush pending writes and evict a file from the Linux page cache without root
+drop_file_cache() {
+    local target_file="$1"
+    if [[ -f "$target_file" ]]; then
+        sync -- "$target_file" 2>/dev/null || true
+        dd if="$target_file" iflag=nocache count=0 status=none 2>/dev/null || true
+    fi
 }
 
 # Helper function to compute a single selected file checksum via rhash (used for redundant .txt files in Step 3)
@@ -1112,7 +1634,7 @@ verify_ps2_iso() {
 # Helper function to extract CRCs of non-txt files inside the archive, sorted by type priority (.iso/.bin, .cue, .jxl, .pdf) and natural track order
 get_game_crcs() {
     local archive="$1"
-    7z l -slt -sccUTF-8 -- "$archive" | awk '
+    7z l -t7z -slt -p -sccUTF-8 -- "$archive" | awk '
         BEGIN { header_done = 0; path = ""; }
         { sub(/\r$/, ""); }
         /^----------/ { header_done = 1; next; }
@@ -1183,6 +1705,289 @@ report_savings() {
     }'
 }
 
+# Helper to print a numbered, dynamically aligned multi-line archive listing
+# (size indented +2 spaces beyond the filename start) and compute total size in bytes
+ARCHIVE_LIST_TOTAL_BYTES=0
+print_archive_list() {
+    local count="$#"
+    local num_width="${#count}"
+    local size_indent=""
+    local idx=0 f size_bytes
+    local -a raw_sizes=() formatted_sizes=()
+
+    ARCHIVE_LIST_TOTAL_BYTES=0
+    if [[ "$count" -eq 0 ]]; then
+        return 0
+    fi
+
+    printf -v size_indent '%*s' $((num_width + 6)) ""
+
+    mapfile -t raw_sizes < <(printf '%s\0' "$@" | xargs -0 stat -c '%s' --)
+    if [[ "${#raw_sizes[@]}" -ne "$count" ]]; then
+        echo "Error: Failed to read file sizes for archive listing."
+        exit 1
+    fi
+
+    # Same awk "%.2f" rounding as every other size in the script (totals, summaries), so the numbers agree on exact halves
+    mapfile -t formatted_sizes < <(
+        printf '%s\n' "${raw_sizes[@]}" | awk '{
+            printf "%.2f MiB / %.2f GiB\n", $1 / 1048576, $1 / 1073741824
+        }'
+    )
+    if [[ "${#formatted_sizes[@]}" -ne "$count" ]]; then
+        echo "Error: Failed to format file sizes for archive listing."
+        exit 1
+    fi
+
+    for f in "$@"; do
+        size_bytes="${raw_sizes[idx]}"
+        ARCHIVE_LIST_TOTAL_BYTES=$((ARCHIVE_LIST_TOTAL_BYTES + size_bytes))
+        printf '  %*d. %s\n%s(%s)\n' \
+            "$num_width" "$((idx + 1))" "${f##*/}" "$size_indent" "${formatted_sizes[idx]}"
+        idx=$((idx + 1))
+    done
+}
+
+# Helper to print the structured multi-line --validate-only closing report
+# Mode: "normal" (post-summary) or "all-duplicates" (early exit when all archives are skipped)
+print_validate_only_report() {
+    local mode="${1:-normal}"
+    local val_checked="archive layout, size/count caps"
+    local val_not_checked=""
+    local dup_count dup_lbl
+
+    if [[ "$USE_REDUMP_DAT" -eq 1 ]]; then
+        val_checked+=", Redump DAT verification"
+    else
+        val_not_checked="Redump DAT verification"
+    fi
+
+    if [[ "$mode" == "all-duplicates" ]]; then
+        val_checked+=", environment guards and duplicate handling"
+        if [[ -n "$val_not_checked" ]]; then
+            val_not_checked+=", "
+        fi
+        val_not_checked+="base timestamp (no remaining archives), input archive integrity (all archives skipped)"
+    elif [[ "$RUN_INPUT_TEST" -eq 1 ]]; then
+        val_checked+=", environment guards, duplicate handling and input archive integrity (7z t)"
+    else
+        val_checked+=", environment guards and duplicate handling"
+        if [[ -n "$val_not_checked" ]]; then
+            val_not_checked+=", "
+        fi
+        val_not_checked+="input archive integrity (use --input-archives-test)"
+    fi
+
+    if [[ -n "$val_not_checked" ]]; then
+        val_not_checked+=", "
+    fi
+    val_not_checked+="disc contents (SYSTEM.CNF/BOOT2), extraction and compression"
+
+    if [[ "$mode" == "all-duplicates" ]]; then
+        dup_count="${#skipped_duplicates[@]}"
+        if [[ "$dup_count" -eq 1 ]]; then
+            dup_lbl="archive"
+        else
+            dup_lbl="archives"
+        fi
+        echo "-> Validation only (--validate-only): ${dup_count} duplicate ${dup_lbl} would be moved to \"$SKIPPED_DIR\"."
+        echo "   No remaining archives to process in \"$TARGET_DIR\"."
+    else
+        echo "-> Validation only (--validate-only):"
+    fi
+    echo "   Passed:      ${val_checked}."
+    echo "   Not checked: ${val_not_checked}."
+    echo "   No files were modified."
+}
+
+# Helper to parse the latest 7z -bsp1 progress percentage (0..100) from a log file
+parse_7z_percent() {
+    local log_file="$1"
+    local pct=0 parsed_pct=""
+
+    if [[ -f "$log_file" ]]; then
+        parsed_pct=$(tail -c 1024 "$log_file" 2>/dev/null | tr '\b\r' '\n' | grep -oE '^ *[0-9]{1,3}%($| )' | tail -n 1 | tr -d ' %' || true)
+        if [[ -n "$parsed_pct" ]]; then
+            pct="$(( 10#$parsed_pct ))"
+            if [[ "$pct" -gt 100 ]]; then
+                pct=100
+            fi
+        fi
+    fi
+
+    printf '%d\n' "$pct"
+}
+
+# Helper to execute one 7z compression pass in the background with unified
+# byte-weighted progress, unified elapsed timer, and 99% memory safety checks
+run_compress_pass() {
+    local pass_num="$1"
+    local pass_total="$2"
+    local pass_label="$3"
+    local pass_bytes="$4"
+    local err_msg="$5"
+    shift 5
+
+    local compress_pid pct overall_pct now elapsed
+
+    : > "$compress_log"
+
+    (
+        cd -- "$ext_dir" && exec 7z a "$@" > "$compress_log" 2>&1
+    ) &
+    compress_pid=$!
+    active_pid="$compress_pid"
+
+    while kill -0 "$compress_pid" 2>/dev/null; do
+        if ! check_memory_safety; then
+            printf "\r\033[K"
+            echo "-> CRITICAL ERROR: System memory reached 99% capacity!"
+            echo "   Killing compression process to protect system stability."
+            kill -9 "$compress_pid" 2>/dev/null || true
+            wait "$compress_pid" 2>/dev/null || true
+            active_pid=""
+            fail_game
+        fi
+        pct=$(parse_7z_percent "$compress_log")
+        if [[ "$total_compress_bytes" -gt 0 ]]; then
+            overall_pct=$(( (completed_compress_bytes * 100 + pass_bytes * pct) / total_compress_bytes ))
+        else
+            overall_pct=0
+        fi
+        if [[ "$overall_pct" -gt 100 ]]; then
+            overall_pct=100
+        fi
+        if [[ "$overall_pct" -lt "$last_overall_pct" ]]; then
+            overall_pct="$last_overall_pct"
+        else
+            last_overall_pct="$overall_pct"
+        fi
+        now=$(date +%s)
+        elapsed=$((now - compress_start))
+        printf "\r   Progress: %3d%% | Elapsed time: %02dm %02ds  [Pass %d/%d: %s]\033[K" \
+            "$overall_pct" $((elapsed / 60)) $((elapsed % 60)) "$pass_num" "$pass_total" "$pass_label"
+        sleep 1
+    done
+
+    if ! wait "$compress_pid" 2>/dev/null; then
+        active_pid=""
+        rm -f "$compress_log"
+        printf "\r\033[K"
+        fail_game "$err_msg"
+    fi
+    active_pid=""
+
+    completed_compress_bytes=$(( completed_compress_bytes + pass_bytes ))
+    if [[ "$total_compress_bytes" -gt 0 ]]; then
+        overall_pct=$(( (completed_compress_bytes * 100) / total_compress_bytes ))
+        if [[ "$overall_pct" -gt 100 ]]; then
+            overall_pct=100
+        fi
+        if [[ "$overall_pct" -gt "$last_overall_pct" ]]; then
+            last_overall_pct="$overall_pct"
+        fi
+    fi
+}
+
+# Helper to extract the first concise error reason from a 7z log file
+extract_7z_error() {
+    local log_file="$1"
+    if [[ ! -f "$log_file" ]]; then
+        return 0
+    fi
+    tr '\b\r' '\n' < "$log_file" 2>/dev/null | awk '
+        BEGIN { err = ""; fallback = ""; sub_err = ""; }
+        {
+            line = $0;
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", line);
+            gsub(/[[:space:]]+/, " ", line);
+            if (line == "") next;
+            if (err == "" && line ~ /^ERROR:[[:space:]]*/) {
+                sub(/^ERROR:[[:space:]]*/, "", line);
+                if (line != "") {
+                    err = line;
+                    exit;
+                }
+            }
+            if (fallback == "" && tolower(line) ~ /(crc failed|data error|headers error|wrong password|unexpected end|cannot allocate|can\x27t allocate|unsupported method|can not open|unavailable data|corrupt)/) {
+                fallback = line;
+            }
+            if (sub_err == "" && line ~ /^(Sub items )?Errors:[[:space:]]*[1-9]/) {
+                sub_err = line;
+            }
+        }
+        END {
+            out = (err != "") ? err : ((fallback != "") ? fallback : sub_err);
+            if (length(out) > 160) {
+                out = substr(out, 1, 157) "...";
+            }
+            if (out != "") {
+                print out;
+            }
+        }
+    ' || true
+}
+
+# Helper to run '7z t' on a single archive in the background with live progress,
+# elapsed timer, 99% memory safety checks, signal-safe active_pid tracking, and
+# error reason extraction via a private temporary log directory in ${TMPDIR:-/tmp}
+# Sets LAST_7Z_TEST_RC, LAST_7Z_TEST_DURATION, and LAST_7Z_TEST_ERR
+LAST_7Z_TEST_RC=0
+LAST_7Z_TEST_DURATION=0
+LAST_7Z_TEST_ERR=""
+run_7z_test() {
+    local archive_path="$1"
+    local test_log test_start test_end test_pid test_rc pct now elapsed
+
+    if ! check_memory_safety; then
+        echo "-> CRITICAL ERROR: System memory reached 99% capacity!"
+        echo "   Aborting archive test to protect system stability."
+        fail_game
+    fi
+
+    ensure_log_tmp_dir
+    test_log="$LOG_TMP_DIR/test_progress.log"
+    : > "$test_log"
+
+    test_start=$(date +%s)
+    7z t -t7z -p -bsp1 -sccUTF-8 -mmemuse="${SEVENZ_MEMUSE_MIB}m" -- "$archive_path" > "$test_log" 2>&1 &
+    test_pid=$!
+    active_pid="$test_pid"
+
+    while kill -0 "$test_pid" 2>/dev/null; do
+        if ! check_memory_safety; then
+            printf "\r\033[K"
+            echo "-> CRITICAL ERROR: System memory reached 99% capacity!"
+            echo "   Killing archive test process to protect system stability."
+            kill -9 "$test_pid" 2>/dev/null || true
+            wait "$test_pid" 2>/dev/null || true
+            active_pid=""
+            rm -f "$test_log"
+            fail_game
+        fi
+        pct=$(parse_7z_percent "$test_log")
+        now=$(date +%s)
+        elapsed=$((now - test_start))
+        printf "\r   Progress: %3d%% | Elapsed time: %02dm %02ds" "$pct" $((elapsed / 60)) $((elapsed % 60))
+        sleep 1
+    done
+
+    test_rc=0
+    wait "$test_pid" 2>/dev/null || test_rc=$?
+    active_pid=""
+
+    LAST_7Z_TEST_ERR=""
+    if [[ "$test_rc" -ne 0 ]]; then
+        LAST_7Z_TEST_ERR=$(extract_7z_error "$test_log")
+    fi
+    rm -f "$test_log"
+
+    test_end=$(date +%s)
+    LAST_7Z_TEST_DURATION=$((test_end - test_start))
+    LAST_7Z_TEST_RC="$test_rc"
+    printf "\r\033[K"
+}
+
 # ==============================================================================
 # Archive Discovery & Scan
 # ==============================================================================
@@ -1190,40 +1995,62 @@ echo ""
 if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
     echo "-> Non-interactive mode (-y): Scanning for game archives in \"$TARGET_DIR\"..."
 else
-    read -r -p "Do you want to scan for game archives in \"$TARGET_DIR\"? (y/N) [default: N]: " scan_confirm || abort_on_eof
-    case "$scan_confirm" in
-        [yY][eE][sS]|[yY])
-            ;;
-        *)
-            echo "Operation aborted by user."
-            exit 0
-            ;;
-    esac
+    if ! ask_yn "Do you want to scan for game archives in \"$TARGET_DIR\"? (y/N) [default: N]: " n; then
+        echo "Operation aborted by user."
+        exit 0
+    fi
     echo ""
     echo "Scanning for game archives in \"$TARGET_DIR\"..."
 fi
 
-mapfile -d '' -t archive_files < <(find "$TARGET_DIR" -maxdepth 1 -type f -iname "*.7z" -print0 | sort -z -V)
+mapfile -d '' -t archive_files < <(find -H "$TARGET_DIR" -maxdepth 1 -type f -iname "*.7z" -print0 | sort -z -V)
 total_files="${#archive_files[@]}"
+
+mapfile -d '' -t symlink_7z_files < <(find -H "$TARGET_DIR" -maxdepth 1 -type l -iname "*.7z" -print0 | sort -z -V)
+symlink_7z_count="${#symlink_7z_files[@]}"
+if [[ "$symlink_7z_count" -gt 0 ]]; then
+    if [[ "$symlink_7z_count" -eq 1 ]]; then
+        echo "Notice: Ignored 1 symlinked .7z file in \"$TARGET_DIR\" (symlinks are skipped for safety)."
+    else
+        echo "Notice: Ignored $symlink_7z_count symlinked .7z files in \"$TARGET_DIR\" (symlinks are skipped for safety)."
+    fi
+fi
+
+mapfile -d '' -t unsupported_archive_files < <(
+    find -H "$TARGET_DIR" -maxdepth 1 \( -type f -o -type l \) \( \
+        -iname "*.zip" -o -iname "*.rar" -o -iname "*.wim" -o \
+        -iname "*.tar" -o -iname "*.gz" -o -iname "*.tgz" -o \
+        -iname "*.bz2" -o -iname "*.tbz" -o -iname "*.tbz2" -o \
+        -iname "*.xz" -o -iname "*.txz" -o -iname "*.zst" -o -iname "*.tzst" -o \
+        -iname "*.lz" -o -iname "*.lz4" -o -iname "*.lzma" -o \
+        -iname "*.lzh" -o -iname "*.lha" -o -iname "*.cab" -o -iname "*.arj" -o -iname "*.ace" -o \
+        -iname "*.7z.[0-9][0-9][0-9]" -o -iname "*.zip.[0-9][0-9][0-9]" -o -iname "*.rar.[0-9][0-9][0-9]" -o \
+        -iname "*.z[0-9][0-9]" -o -iname "*.r[0-9][0-9]" \
+    \) -print0 | sort -z -V
+)
+unsupported_archive_count="${#unsupported_archive_files[@]}"
+if [[ "$unsupported_archive_count" -gt 0 ]]; then
+    if [[ "$unsupported_archive_count" -eq 1 ]]; then
+        echo "Notice: Ignored 1 non-.7z or split archive file in \"$TARGET_DIR\" (only single-volume .7z archives are supported; convert other formats to .7z first, see README.md)."
+    else
+        echo "Notice: Ignored $unsupported_archive_count non-.7z or split archive files in \"$TARGET_DIR\" (only single-volume .7z archives are supported; convert other formats to .7z first, see README.md)."
+    fi
+fi
 
 if [[ "$total_files" -eq 0 ]]; then
     echo "No .7z archives found in \"$TARGET_DIR\"."
+    if [[ "$unsupported_archive_count" -gt 0 ]]; then
+        echo "Convert non-.7z or split game archives to single-volume .7z archives first (see README.md for PeaZip Store-mode conversion steps)."
+    fi
     exit 0
 fi
 
 echo "--------------------------------------------------"
 echo "Archives found ($total_files):"
 
-total_scan_bytes=0
-
 # List archives naturally sorted and calculate total size
-for f in "${archive_files[@]}"; do
-    size_bytes=$(stat -c %s "$f")
-    total_scan_bytes=$((total_scan_bytes + size_bytes))
-    awk -v name="$(basename "$f")" -v bytes="$size_bytes" 'BEGIN {
-        printf "  - %-45s (%.2f MiB / %.2f GiB)\n", name, bytes / 1048576, bytes / 1073741824
-    }'
-done
+print_archive_list "${archive_files[@]}"
+total_scan_bytes="$ARCHIVE_LIST_TOTAL_BYTES"
 
 awk -v bytes="$total_scan_bytes" 'BEGIN {
     printf "\nTotal Archive Size: %.2f GiB\n", bytes / 1073741824
@@ -1243,7 +2070,7 @@ while IFS= read -r -d '' candidate_dat; do
         REDUMP_DAT_VERSION="$candidate_ver"
         valid_dat_count=$((valid_dat_count + 1))
     fi
-done < <(find "$TARGET_DIR" -maxdepth 1 -type f -iname "*.dat" -print0 | sort -z -V)
+done < <(find -H "$TARGET_DIR" -maxdepth 1 -type f -iname "*.dat" -print0 | sort -z -V)
 
 if [[ -n "$REDUMP_DAT_FILE" ]]; then
     if [[ "$valid_dat_count" -gt 1 ]]; then
@@ -1263,17 +2090,13 @@ if [[ -n "$REDUMP_DAT_FILE" ]]; then
             echo "-> Non-interactive mode (-y): Redump DAT verification: Enabled (Version: $REDUMP_DAT_VERSION)"
         fi
     else
-        read -r -p "Do you want to verify game archives against this Redump DAT file? (Y/n) [default: Y]: " redump_confirm || abort_on_eof
-        case "$redump_confirm" in
-            [nN][oO]|[nN])
-                USE_REDUMP_DAT=0
-                echo "-> Redump DAT verification: Disabled"
-                ;;
-            *)
-                USE_REDUMP_DAT=1
-                echo "-> Redump DAT verification: Enabled (Version: $REDUMP_DAT_VERSION)"
-                ;;
-        esac
+        if ask_yn "Do you want to verify game archives against this Redump DAT file? (Y/n) [default: Y]: " y; then
+            USE_REDUMP_DAT=1
+            echo "-> Redump DAT verification: Enabled (Version: $REDUMP_DAT_VERSION)"
+        else
+            USE_REDUMP_DAT=0
+            echo "-> Redump DAT verification: Disabled"
+        fi
     fi
 else
     echo "⚠️  WARNING: No Redump \".dat\" file found in \"$TARGET_DIR\"."
@@ -1288,17 +2111,13 @@ else
             exit 1
         fi
     else
-        read -r -p "Do you want to proceed without Redump verification? (y/N) [default: N]: " no_dat_confirm || abort_on_eof
-        case "$no_dat_confirm" in
-            [yY][eE][sS]|[yY])
-                USE_REDUMP_DAT=0
-                echo "-> Proceeding without Redump verification..."
-                ;;
-            *)
-                echo "Operation aborted by user."
-                exit 0
-                ;;
-        esac
+        if ask_yn "Do you want to proceed without Redump verification? (y/N) [default: N]: " n; then
+            USE_REDUMP_DAT=0
+            echo "-> Proceeding without Redump verification..."
+        else
+            echo "Operation aborted by user."
+            exit 0
+        fi
     fi
 fi
 echo ""
@@ -1308,15 +2127,10 @@ echo "To avoid unintended personal data loss, scanning directory structures of a
 if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
     echo "-> Non-interactive mode (-y): Proceeding with directory structure scan..."
 else
-    read -r -p "Do you want to proceed? (Y/n) [default: Y]: " validate_confirm || abort_on_eof
-    case "$validate_confirm" in
-        [nN][oO]|[nN])
-            echo "Operation aborted by user."
-            exit 0
-            ;;
-        *)
-            ;;
-    esac
+    if ! ask_yn "Do you want to proceed? (Y/n) [default: Y]: " y; then
+        echo "Operation aborted by user."
+        exit 0
+    fi
 fi
 
 # Validate that the temporary staging root directories do not already exist before scanning archives
@@ -1344,25 +2158,40 @@ for f in "${archive_files[@]}"; do
     fname=$(basename "$f")
     expected_base="${fname%.[7][zZ]}"
 
-    if ! archive_slt=$(7z l -slt -sccUTF-8 -- "$f" 2>/dev/null); then
-        echo "Found an archive named \"$fname\" that could not be read (corrupt or invalid .7z archive). Fix or remove the non-compliant archive before relaunching this script."
+    if ! archive_slt=$(7z l -t7z -slt -p -sccUTF-8 -- "$f" 2>/dev/null); then
+        echo "Found an archive named \"$fname\" that could not be read (corrupt, encrypted, or invalid .7z archive). Fix or remove the non-compliant archive before relaunching this script."
         echo "Aborting the process"
         exit 1
     fi
     archive_status=$(EXPECTED_BASE="$expected_base" awk '
         BEGIN {
             expected_base = ENVIRON["EXPECTED_BASE"];
+            MAX_ARCHIVE_FILES = 100;          # Hard cap of 100 files in an input archive
+            MAX_NON_TXT_FILES = 99;           # Max 99 surviving non-.txt files (leaves >= 1 slot for Verification.txt)
+            MAX_ISO_BYTES = 8547991552;       # 8,152 MiB (DVD-9 ceiling)
+            MAX_BIN_BYTES = 847249408;        # 808 MiB (80-min raw 2352-byte CD-ROM ceiling)
+            MAX_AUX_BYTES = 41811968;         # 39.875 MiB (40,832 KiB combined JXL/PDF cap)
+            MAX_ARCHIVE_BYTES = 8589934592;   # 8,192 MiB (8.00 GiB total uncompressed cap)
+
             header_done = 0;
             file_count = 0;
+            txt_count = 0;
             iso_count = 0;
             bin_count = 0;
             cue_count = 0;
             invalid_ext = 0;
             has_subdir = 0;
+            has_encrypted = 0;
             name_mismatch = 0;
+            invalid_size = 0;
+            iso_bytes = 0;
+            bin_total_bytes = 0;
+            aux_total_bytes = 0;
+            total_uncompressed_bytes = 0;
 
             curr_path = "";
             curr_folder = 0;
+            curr_size = "";
         }
 
         { sub(/\r$/, ""); }
@@ -1374,11 +2203,12 @@ for f in "${archive_files[@]}"; do
 
         header_done && /^Path = / {
             if (curr_path != "") {
-                process_item(curr_path, curr_folder);
+                process_item(curr_path, curr_folder, curr_size);
             }
             curr_path = $0;
             sub(/^Path = /, "", curr_path);
             curr_folder = 0;
+            curr_size = "";
         }
 
         header_done && /^Folder = / {
@@ -1389,9 +2219,27 @@ for f in "${archive_files[@]}"; do
             }
         }
 
+        header_done && /^Size = / {
+            curr_size = $0;
+            sub(/^Size = /, "", curr_size);
+        }
+
+        header_done && /^Encrypted = / {
+            val = $0;
+            sub(/^Encrypted = /, "", val);
+            if (val == "+") {
+                has_encrypted++;
+            }
+        }
+
         END {
             if (curr_path != "") {
-                process_item(curr_path, curr_folder);
+                process_item(curr_path, curr_folder, curr_size);
+            }
+
+            if (has_encrypted > 0) {
+                print "ENCRYPTED";
+                exit;
             }
 
             if (has_subdir > 0) {
@@ -1454,16 +2302,59 @@ for f in "${archive_files[@]}"; do
                 exit;
             }
 
+            if (file_count > MAX_ARCHIVE_FILES) {
+                print "TOO_MANY_FILES";
+                exit;
+            }
+
+            if ((file_count - txt_count) > MAX_NON_TXT_FILES) {
+                print "TOO_MANY_NON_TXT_FILES";
+                exit;
+            }
+
+            if (invalid_size > 0) {
+                print "INVALID_SIZE";
+                exit;
+            }
+
+            if (iso_bytes > MAX_ISO_BYTES) {
+                print "ISO_TOO_LARGE";
+                exit;
+            }
+
+            if (bin_total_bytes > MAX_BIN_BYTES) {
+                print "BIN_TOO_LARGE";
+                exit;
+            }
+
+            if (aux_total_bytes > MAX_AUX_BYTES) {
+                print "AUX_TOO_LARGE";
+                exit;
+            }
+
+            if (total_uncompressed_bytes > MAX_ARCHIVE_BYTES) {
+                print "ARCHIVE_TOO_LARGE";
+                exit;
+            }
+
             print "OK";
         }
 
-        function process_item(p, f,    n, ext_parts, ext, base_part) {
+        function process_item(p, f, sz_str,    n, ext_parts, ext, base_part, sz_num) {
             if (f == 1 || p ~ /[\/\\]/) {
                 has_subdir++;
                 return;
             }
 
             file_count++;
+
+            if (sz_str !~ /^[0-9]+$/) {
+                invalid_size++;
+                sz_num = 0;
+            } else {
+                sz_num = sz_str + 0;
+            }
+            total_uncompressed_bytes += sz_num;
 
             ext = "";
             base_part = p;
@@ -1476,21 +2367,35 @@ for f in "${archive_files[@]}"; do
             if (ext == "iso") {
                 iso_count++;
                 if (base_part != expected_base) name_mismatch++;
+                if (sz_num <= 0) invalid_size++;
+                iso_bytes += sz_num;
             } else if (ext == "bin") {
                 bin_count++;
                 bin_bases[bin_count] = base_part;
+                if (sz_num <= 0) invalid_size++;
+                bin_total_bytes += sz_num;
             } else if (ext == "cue") {
                 cue_count++;
                 if (base_part != expected_base) name_mismatch++;
-            } else if (ext == "txt" || ext == "jxl" || ext == "pdf") {
-                # Allowed metadata/documentation files (any name permitted at root)
+                if (sz_num <= 0) invalid_size++;
+            } else if (ext == "jxl" || ext == "pdf") {
+                # Allowed auxiliary media/documentation files (any name permitted at root)
+                aux_total_bytes += sz_num;
+            } else if (ext == "txt") {
+                # Redundant text files (removed in Step 4; still counted in total uncompressed cap)
+                txt_count++;
             } else {
                 invalid_ext++;
             }
         }
     ' <<< "$archive_slt")
 
-    if [[ "$archive_status" == "HAS_SUBDIR" ]]; then
+    if [[ "$archive_status" == "ENCRYPTED" ]]; then
+        echo "Found an archive named \"$fname\" that contains encrypted files (encrypted archives are not supported)."
+        echo "Please decrypt or re-create \"$fname\" without a password before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "HAS_SUBDIR" ]]; then
         echo "Found an archive named \"$fname\" that contains subdirectories."
         echo "Please flatten the directory structure inside \"$fname\" so all files are at the root of the archive before relaunching this script."
         echo "Aborting the process"
@@ -1498,6 +2403,41 @@ for f in "${archive_files[@]}"; do
     elif [[ "$archive_status" == "NAME_MISMATCH" ]]; then
         echo "Found an archive named \"$fname\" whose internal game file names do not match the archive name."
         echo "Please make the game file names inside \"$fname\" match \"$expected_base\" (or \"$expected_base (Track n).bin\" for multi-track CD games) before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "TOO_MANY_FILES" ]]; then
+        echo "Found an archive named \"$fname\" containing more than 100 files (maximum allowed in an input archive)."
+        echo "Fix or remove the non-compliant archive before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "TOO_MANY_NON_TXT_FILES" ]]; then
+        echo "Found an archive named \"$fname\" containing 100 non-text files with no .txt file to replace (leaving no room for Verification.txt within the 100-file limit)."
+        echo "Fix or remove the non-compliant archive before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "INVALID_SIZE" ]]; then
+        echo "Found an archive named \"$fname\" containing an empty disc file or an unreadable internal file size."
+        echo "Fix or remove the non-compliant archive before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "ISO_TOO_LARGE" ]]; then
+        echo "Found an archive named \"$fname\" containing an ISO image exceeding the 8,152 MiB DVD-9 limit."
+        echo "Fix or remove the non-compliant archive before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "BIN_TOO_LARGE" ]]; then
+        echo "Found an archive named \"$fname\" whose combined BIN tracks exceed the 808 MiB CD-ROM limit."
+        echo "Fix or remove the non-compliant archive before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "AUX_TOO_LARGE" ]]; then
+        echo "Found an archive named \"$fname\" whose combined JXL/PDF extra files exceed the 39.875 MiB (40,832 KiB) limit."
+        echo "Fix or remove the non-compliant archive before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "ARCHIVE_TOO_LARGE" ]]; then
+        echo "Found an archive named \"$fname\" whose total uncompressed contents exceed the 8,192 MiB (8.00 GiB) limit."
+        echo "Fix or remove the non-compliant archive before relaunching this script."
         echo "Aborting the process"
         exit 1
     elif [[ "$archive_status" != "OK" ]]; then
@@ -1533,6 +2473,8 @@ else
 fi
 
 # Pre-flight overwrite check for archives that already exist in GAMES_DIR
+duplicate_summary="None found"
+skipped_duplicates=()
 if [[ -d "$GAMES_DIR" ]]; then
     duplicate_archives=()
     for f in "${archive_files[@]}"; do
@@ -1547,75 +2489,151 @@ if [[ -d "$GAMES_DIR" ]]; then
         echo ""
         echo "--------------------------------------------------"
         echo "⚠️  WARNING: The following archives already exist in \"$GAMES_DIR\" (${#duplicate_archives[@]}):"
-        for dup_f in "${duplicate_archives[@]}"; do
-            dup_size_bytes=$(stat -c %s "$dup_f")
-            awk -v name="$(basename "$dup_f")" -v bytes="$dup_size_bytes" 'BEGIN {
-                printf "  - %-45s (%.2f MiB / %.2f GiB)\n", name, bytes / 1048576, bytes / 1073741824
-            }'
-        done
+        print_archive_list "${duplicate_archives[@]}"
         echo "--------------------------------------------------"
+
+        if [[ "${#duplicate_archives[@]}" -eq 1 ]]; then
+            dup_word="archive"
+        else
+            dup_word="archives"
+        fi
+
+        dup_action="exit"
         if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
             if [[ "$CLI_OVERWRITE_MODE" == "overwrite" ]]; then
-                echo "-> Non-interactive mode (--overwrite-existing): Overwriting existing archives in \"$GAMES_DIR\"..."
-                overwrite_confirm="y"
+                if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
+                    echo "-> Non-interactive mode (--overwrite-existing): Existing archives in \"$GAMES_DIR\" would be overwritten..."
+                else
+                    echo "-> Non-interactive mode (--overwrite-existing): Overwriting existing archives in \"$GAMES_DIR\"..."
+                fi
+                dup_action="overwrite"
             elif [[ "$CLI_OVERWRITE_MODE" == "skip" ]]; then
-                echo "-> Non-interactive mode (--skip-existing): Skipping existing archives and moving them to \"$SKIPPED_DIR\"..."
-                overwrite_confirm="N"
+                if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
+                    echo "-> Non-interactive mode (--skip-existing): Skipping existing archives (would be moved to \"$SKIPPED_DIR\")..."
+                else
+                    echo "-> Non-interactive mode (--skip-existing): Skipping existing archives (will be moved to \"$SKIPPED_DIR\")..."
+                fi
+                dup_action="skip"
             else
-                echo "-> Non-interactive mode (-y): Skipping existing archives and moving them to \"$SKIPPED_DIR\"..."
-                overwrite_confirm="N"
+                if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
+                    echo "-> Non-interactive mode (-y): Skipping existing archives (would be moved to \"$SKIPPED_DIR\")..."
+                else
+                    echo "-> Non-interactive mode (-y): Skipping existing archives (will be moved to \"$SKIPPED_DIR\")..."
+                fi
+                dup_action="skip"
             fi
         else
-            echo "Entering 'y' will reprocess these archives and overwrite the existing files in \"$GAMES_DIR\"."
-            echo "Entering 'N' will skip these archives and move them to \"$SKIPPED_DIR\"."
-            read -r -p "Do you want to proceed with overwriting the existing archives? (y/N) [default: N]: " overwrite_confirm || abort_on_eof
+            echo "Entering 'o' will reprocess these archives and overwrite the existing files in \"$GAMES_DIR\"."
+            echo "Entering 's' will skip these archives and move them to \"$SKIPPED_DIR\" when the task launches."
+            echo "Entering 'E' (or pressing Enter) will exit without modifying any files."
+            while true; do
+                read -r -p "Choose an action for existing archives: [o]verwrite / [s]kip / [E]xit [default: E]: " dup_reply || abort_on_eof
+                case "${dup_reply,,}" in
+                    o|overwrite)
+                        dup_action="overwrite"
+                        break
+                        ;;
+                    s|skip)
+                        dup_action="skip"
+                        break
+                        ;;
+                    ""|e|exit)
+                        dup_action="exit"
+                        break
+                        ;;
+                    *)
+                        echo "Invalid response. Please enter 'o' (overwrite), 's' (skip), or 'e' (exit; or press Enter to exit)."
+                        ;;
+                esac
+            done
         fi
-        case "$overwrite_confirm" in
-            [yY][eE][sS]|[yY])
-                echo "-> Proceeding with all $total_files archives (existing files in \"$GAMES_DIR\" will be overwritten)."
-                echo ""
-                ;;
-            *)
-                if [[ ( -e "$SKIPPED_DIR" || -L "$SKIPPED_DIR" ) && ! -d "$SKIPPED_DIR" ]]; then
-                    echo "Error: Skipped archives path \"$SKIPPED_DIR\" already exists and is not a directory. Please remove or rename it before relaunching this script."
-                    exit 1
-                fi
-                if [[ ! -d "$SKIPPED_DIR" ]]; then
-                    mkdir -p "$SKIPPED_DIR"
-                    echo "-> Created directory: \"$SKIPPED_DIR\""
-                fi
-                for dup_f in "${duplicate_archives[@]}"; do
-                    mv -f "$dup_f" "$SKIPPED_DIR/"
-                done
-                echo "-> Moved ${#duplicate_archives[@]} duplicate archive(s) to \"$SKIPPED_DIR\"."
 
-                mapfile -d '' -t archive_files < <(find "$TARGET_DIR" -maxdepth 1 -type f -iname "*.7z" -print0 | sort -z -V)
-                total_files="${#archive_files[@]}"
-                if [[ "$total_files" -eq 0 ]]; then
+        if [[ "$dup_action" == "exit" ]]; then
+            echo "Operation aborted by user."
+            exit 0
+        elif [[ "$dup_action" == "overwrite" ]]; then
+            duplicate_summary="Overwrite ${#duplicate_archives[@]} existing ${dup_word} in PS2-Games/"
+            echo "-> Proceeding with all $total_files archives (existing files in \"$GAMES_DIR\" will be overwritten)."
+            echo ""
+        else
+            if [[ ( -e "$SKIPPED_DIR" || -L "$SKIPPED_DIR" ) && ! -d "$SKIPPED_DIR" ]]; then
+                echo "Error: Skipped archives path \"$SKIPPED_DIR\" already exists and is not a directory. Please remove or rename it before relaunching this script."
+                exit 1
+            fi
+
+            declare -A is_dup_archive=()
+            for dup_f in "${duplicate_archives[@]}"; do
+                is_dup_archive["$dup_f"]=1
+            done
+            skipped_duplicates=("${duplicate_archives[@]}")
+
+            remaining_archives=()
+            for cand_f in "${archive_files[@]}"; do
+                if [[ ! -v is_dup_archive["$cand_f"] ]]; then
+                    remaining_archives+=("$cand_f")
+                fi
+            done
+            if [[ "${#remaining_archives[@]}" -gt 0 ]]; then
+                archive_files=("${remaining_archives[@]}")
+            else
+                archive_files=()
+            fi
+            total_files="${#archive_files[@]}"
+
+            if [[ "$total_files" -eq 0 ]]; then
+                echo ""
+                if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
+                    print_validate_only_report "all-duplicates"
+                    exit 0
+                fi
+                move_and_exit=0
+                if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+                    echo "Move ${#skipped_duplicates[@]} duplicate ${dup_word} to \"Skipped-PS2-Game-Archives/\" and exit? (Y/n) [default: Y]: y"
+                    echo "-> Non-interactive mode (-y): Moving ${#skipped_duplicates[@]} duplicate ${dup_word} to \"$SKIPPED_DIR\" and exiting..."
+                    move_and_exit=1
+                else
+                    if ask_yn "Move ${#skipped_duplicates[@]} duplicate ${dup_word} to \"Skipped-PS2-Game-Archives/\" and exit? (Y/n) [default: Y]: " y; then
+                        move_and_exit=1
+                    fi
+                fi
+
+                if [[ "$move_and_exit" -eq 1 ]]; then
+                    if [[ ! -d "$SKIPPED_DIR" ]]; then
+                        mkdir -p "$SKIPPED_DIR"
+                        echo "-> Created directory: \"$SKIPPED_DIR\""
+                    fi
+                    for dup_f in "${skipped_duplicates[@]}"; do
+                        mv -f "$dup_f" "$SKIPPED_DIR/"
+                    done
+                    echo "-> Moved ${#skipped_duplicates[@]} duplicate ${dup_word} to \"$SKIPPED_DIR\"."
                     echo ""
                     echo "All duplicate archives have been moved to \"$SKIPPED_DIR\"."
                     echo "No remaining archives to process in \"$TARGET_DIR\"."
                     exit 0
+                else
+                    echo "Operation aborted by user."
+                    exit 0
                 fi
+            fi
 
-                echo ""
-                echo "--------------------------------------------------"
-                echo "Remaining archives to process ($total_files):"
-                total_scan_bytes=0
-                for rem_f in "${archive_files[@]}"; do
-                    size_bytes=$(stat -c %s "$rem_f")
-                    total_scan_bytes=$((total_scan_bytes + size_bytes))
-                    awk -v name="$(basename "$rem_f")" -v bytes="$size_bytes" 'BEGIN {
-                        printf "  - %-45s (%.2f MiB / %.2f GiB)\n", name, bytes / 1048576, bytes / 1073741824
-                    }'
-                done
+            duplicate_summary="Skip ${#skipped_duplicates[@]} existing ${dup_word} (will be moved to Skipped-PS2-Game-Archives/)"
+            if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
+                echo "-> Marked ${#skipped_duplicates[@]} duplicate ${dup_word} (would be moved to \"$SKIPPED_DIR\" when the task launches)."
+            else
+                echo "-> Marked ${#skipped_duplicates[@]} duplicate ${dup_word} to be moved to \"$SKIPPED_DIR\" when the task launches."
+            fi
 
-                awk -v bytes="$total_scan_bytes" 'BEGIN {
-                    printf "\nTotal Remaining Archive Size: %.2f GiB\n", bytes / 1073741824
-                }'
-                echo "--------------------------------------------------"
-                ;;
-        esac
+            echo ""
+            echo "--------------------------------------------------"
+            echo "Remaining archives to process ($total_files):"
+            print_archive_list "${archive_files[@]}"
+            total_scan_bytes="$ARCHIVE_LIST_TOTAL_BYTES"
+
+            awk -v bytes="$total_scan_bytes" 'BEGIN {
+                printf "\nTotal Remaining Archive Size: %.2f GiB\n", bytes / 1073741824
+            }'
+            echo "--------------------------------------------------"
+        fi
     fi
 fi
 
@@ -1623,21 +2641,17 @@ fi
 if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
     echo "-> Non-interactive mode (-y): Proceeding with validated archives..."
 else
-    read -r -p "Do you want to keep working with these archives? (y/N) [default: N]: " confirm || abort_on_eof
-    case "$confirm" in
-        [yY][eE][sS]|[yY])
-            ;;
-        *)
-            echo "Operation aborted by user."
-            exit 0
-            ;;
-    esac
+    if ! ask_yn "Do you want to keep working with these archives? (y/N) [default: N]: " n; then
+        echo "Operation aborted by user."
+        exit 0
+    fi
 fi
 
 # ==============================================================================
-# Output Directory Setup
+# Output Directory Setup (deferred until launch confirmation)
 # ==============================================================================
-# Check if destination directory exists, prompt user if missing
+# Check if destination directory exists, prompt user if missing (actual mkdir runs after launch confirmation)
+need_create_games_dir=0
 if [[ ( -e "$GAMES_DIR" || -L "$GAMES_DIR" ) && ! -d "$GAMES_DIR" ]]; then
     echo "Error: Output path \"$GAMES_DIR\" already exists and is not a directory. Please remove or rename it before relaunching this script."
     exit 1
@@ -1646,20 +2660,20 @@ if [[ ! -d "$GAMES_DIR" ]]; then
     echo ""
     echo "Notice: Output directory \"$GAMES_DIR\" does not exist."
     if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
-        mkdir -p "$GAMES_DIR"
-        echo "-> Non-interactive mode (-y): Created directory: \"$GAMES_DIR\""
+        need_create_games_dir=1
+        if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
+            echo "-> Non-interactive mode (-y): Directory \"$GAMES_DIR\" would be created when the task launches."
+        else
+            echo "-> Non-interactive mode (-y): Directory \"$GAMES_DIR\" will be created when the task launches."
+        fi
     else
-        read -r -p "Would you like to create \"PS2-Games\" in current directory and continue? (y/N) [default: N]: " dir_confirm || abort_on_eof
-        case "$dir_confirm" in
-            [yY][eE][sS]|[yY])
-                mkdir -p "$GAMES_DIR"
-                echo "-> Created directory: \"$GAMES_DIR\""
-                ;;
-            *)
-                echo "Operation aborted by user."
-                exit 0
-                ;;
-        esac
+        if ask_yn "Would you like to create \"PS2-Games\" in \"$TARGET_DIR\" and continue? (y/N) [default: N]: " n; then
+            need_create_games_dir=1
+            echo "-> Directory \"$GAMES_DIR\" will be created when the task launches."
+        else
+            echo "Operation aborted by user."
+            exit 0
+        fi
     fi
 fi
 
@@ -1702,24 +2716,17 @@ if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
         echo "-> Non-interactive mode (--timestamp): Base timestamp set to: $custom_local ($custom_utc)"
     fi
 else
-    read -r -p "This timestamp will be used as a base to regularize the timestamps of the rest of the archives. Do you want to change the base timestamp? (Y/n) [default: Y]: " ts_confirm || abort_on_eof
-
     prompt_custom_ts=1
-    case "$ts_confirm" in
-        [nN][oO]|[nN])
-            if [[ "$base_archive_epoch" -lt "$MIN_BASE_EPOCH" ]]; then
-                echo "⚠️  WARNING: The first archive's timestamp ($first_archive_utc) is older than 2014-01-01 00:00:00 UTC."
-                echo "Please enter a base timestamp on or after 2014-01-01T00:00:00Z so archives are never older than the games inside them."
-                prompt_custom_ts=1
-            else
-                echo "-> Keeping first archive's timestamp as base."
-                prompt_custom_ts=0
-            fi
-            ;;
-        *)
+    if ! ask_yn "This timestamp will be used as a base to regularize the timestamps of the rest of the archives. Do you want to change the base timestamp? (Y/n) [default: Y]: " y; then
+        if [[ "$base_archive_epoch" -lt "$MIN_BASE_EPOCH" ]]; then
+            echo "⚠️  WARNING: The first archive's timestamp ($first_archive_utc) is older than 2014-01-01 00:00:00 UTC."
+            echo "Please enter a base timestamp on or after 2014-01-01T00:00:00Z so archives are never older than the games inside them."
             prompt_custom_ts=1
-            ;;
-    esac
+        else
+            echo "-> Keeping first archive's timestamp as base."
+            prompt_custom_ts=0
+        fi
+    fi
 
     if [[ "$prompt_custom_ts" -eq 1 ]]; then
         while true; do
@@ -1746,33 +2753,6 @@ fi
 # Processing Options
 # ==============================================================================
 
-# Prompt for optional 7z integrity test (Default: Yes)
-echo ""
-if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
-    if [[ "$CLI_INTEGRITY_MODE" == "disable" ]]; then
-        RUN_INTEGRITY_TEST=0
-        echo "-> Non-interactive mode (--no-integrity-test): 7z archive integrity test: Disabled"
-    elif [[ "$CLI_INTEGRITY_MODE" == "enable" ]]; then
-        RUN_INTEGRITY_TEST=1
-        echo "-> Non-interactive mode (--integrity-test): 7z archive integrity test: Enabled"
-    else
-        RUN_INTEGRITY_TEST=1
-        echo "-> Non-interactive mode (-y): 7z archive integrity test: Enabled"
-    fi
-else
-    read -r -p "Perform '7z t' archive integrity test on new archives? (Y/n) [default: Y]: " test_choice || abort_on_eof
-    case "$test_choice" in
-        [nN][oO]|[nN])
-            RUN_INTEGRITY_TEST=0
-            echo "-> 7z archive integrity test: Disabled"
-            ;;
-        *)
-            RUN_INTEGRITY_TEST=1
-            echo "-> 7z archive integrity test: Enabled"
-            ;;
-    esac
-fi
-
 # Prompt for hash calculation during extraction (Default: SHA-1)
 echo ""
 if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
@@ -1787,42 +2767,274 @@ else
     echo "  [1] SHA-1     (Default) (Legacy, low error detection reliability, super fast (use for comparing hashes against sources e.g. Redump))"
     echo "  [2] SHA-512   (Modern, high error detection reliability, fast (use for a balance of speed and reliability))"
     echo "  [3] SHA3-512  (Post-modern, top-tier error detection reliability, slow (use for ensuring maximum reliability))"
-    read -r -p "Enter choice (1-3) [default: 1]: " checksum_choice || abort_on_eof
+    while true; do
+        read -r -p "Enter choice (1-3) [default: 1]: " checksum_choice || abort_on_eof
+        case "$checksum_choice" in
+            ""|1)
+                CHECKSUM_ALGO="SHA-1"
+                echo "-> Hash calculation: Enabled (SHA-1)"
+                break
+                ;;
+            2)
+                CHECKSUM_ALGO="SHA-512"
+                echo "-> Hash calculation: Enabled (SHA-512)"
+                break
+                ;;
+            3)
+                CHECKSUM_ALGO="SHA3-512"
+                echo "-> Hash calculation: Enabled (SHA3-512)"
+                break
+                ;;
+            *)
+                echo "Invalid choice. Please enter 1, 2, or 3 (or press Enter for default: 1)."
+                ;;
+        esac
+    done
+fi
 
-    case "$checksum_choice" in
-        2)
-            CHECKSUM_ALGO="SHA-512"
-            echo "-> Hash calculation: Enabled (SHA-512)"
-            ;;
-        3)
-            CHECKSUM_ALGO="SHA3-512"
-            echo "-> Hash calculation: Enabled (SHA3-512)"
-            ;;
-        *)
-            CHECKSUM_ALGO="SHA-1"
-            echo "-> Hash calculation: Enabled (SHA-1)"
-            ;;
-    esac
+# Prompt for optional 7z test on newly created (output) archives in Step 9 (Default: Yes)
+echo ""
+if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+    if [[ "$CLI_OUTPUT_TEST_MODE" == "disable" ]]; then
+        RUN_OUTPUT_TEST=0
+        echo "-> Non-interactive mode (--no-output-archives-test): Output archive test: Disabled"
+    elif [[ "$CLI_OUTPUT_TEST_MODE" == "enable" ]]; then
+        RUN_OUTPUT_TEST=1
+        echo "-> Non-interactive mode (--output-archives-test): Output archive test: Enabled"
+    else
+        RUN_OUTPUT_TEST=1
+        echo "-> Non-interactive mode (-y): Output archive test: Enabled"
+    fi
+else
+    if ask_yn "Perform '7z t' on the new (output) archives? (Y/n) [default: Y]: " y; then
+        RUN_OUTPUT_TEST=1
+        echo "-> Output archive test: Enabled"
+    else
+        RUN_OUTPUT_TEST=0
+        echo "-> Output archive test: Disabled"
+    fi
+fi
+
+# Prompt for optional read-only 7z test on remaining input archives now (Default: No)
+echo ""
+RUN_INPUT_TEST=0
+if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+    if [[ "$CLI_INPUT_TEST_MODE" == "enable" ]]; then
+        RUN_INPUT_TEST=1
+        echo "-> Non-interactive mode (--input-archives-test): Input archive test: Enabled"
+    elif [[ "$CLI_INPUT_TEST_MODE" == "disable" ]]; then
+        RUN_INPUT_TEST=0
+        echo "-> Non-interactive mode (--no-input-archives-test): Input archive test: Disabled"
+    else
+        RUN_INPUT_TEST=0
+        echo "-> Non-interactive mode (-y): Input archive test: Disabled"
+    fi
+else
+    if [[ "$total_files" -eq 1 ]]; then
+        input_arc_word="archive"
+    else
+        input_arc_word="archives"
+    fi
+    if [[ "${#skipped_duplicates[@]}" -gt 0 ]]; then
+        input_arc_scope="remaining input"
+    else
+        input_arc_scope="input"
+    fi
+    if ask_yn "Run '7z t' on the $total_files ${input_arc_scope} ${input_arc_word} now (read-only; can take a long time for large libraries)? (y/N) [default: N]: " n; then
+        RUN_INPUT_TEST=1
+        echo "-> Input archive test: Enabled"
+    else
+        RUN_INPUT_TEST=0
+        echo "-> Input archive test: Disabled"
+    fi
+fi
+
+# Validate temporary log directory (${TMPDIR:-/tmp}) before running input tests or launching the batch
+# (--validate-only without --input-archives-test never creates logs and does not require TMPDIR)
+if [[ "$VALIDATE_ONLY" -eq 0 || "$RUN_INPUT_TEST" -eq 1 ]]; then
+    validate_tmp_dir
+fi
+
+# Optional read-only input archive integrity test (tests all remaining archives before summarizing/launching)
+recap_input_test="Not run"
+if [[ "$RUN_INPUT_TEST" -eq 1 ]]; then
+    ensure_log_tmp_dir
+    echo ""
+    echo "Testing input archives (7z t)..."
+    input_test_start=$(date +%s)
+    input_test_idx=0
+    input_test_passed=0
+    input_test_failed=()
+
+    for test_arc in "${archive_files[@]}"; do
+        input_test_idx=$((input_test_idx + 1))
+        test_arc_name=$(basename "$test_arc")
+        echo "-> Testing input archive [$input_test_idx/$total_files]: \"$test_arc_name\""
+
+        run_7z_test "$test_arc"
+        dd if="$test_arc" iflag=nocache count=0 status=none 2>/dev/null || true
+
+        if [[ "$LAST_7Z_TEST_RC" -eq 0 ]]; then
+            input_test_passed=$((input_test_passed + 1))
+            printf -- "-> OK in %dm %ds\n" $((LAST_7Z_TEST_DURATION / 60)) $((LAST_7Z_TEST_DURATION % 60))
+        else
+            if [[ -n "$LAST_7Z_TEST_ERR" ]]; then
+                test_fail_reason="$LAST_7Z_TEST_ERR"
+            else
+                test_fail_reason="7z t reported errors"
+            fi
+            input_test_failed+=("\"$test_arc_name\" ($test_fail_reason)")
+            printf -- "-> FAILED in %dm %ds: \"%s\" (%s)\n" \
+                $((LAST_7Z_TEST_DURATION / 60)) $((LAST_7Z_TEST_DURATION % 60)) "$test_arc_name" "$test_fail_reason"
+        fi
+    done
+
+    input_test_end=$(date +%s)
+    input_test_duration=$((input_test_end - input_test_start))
+    input_test_min=$((input_test_duration / 60))
+    input_test_sec=$((input_test_duration % 60))
+
+    if [[ "${#input_test_failed[@]}" -gt 0 ]]; then
+        echo ""
+        echo "-> ERROR: Input archive test failed for ${#input_test_failed[@]} of $total_files archive(s) (finished in ${input_test_min}m ${input_test_sec}s):"
+        for bad_arc in "${input_test_failed[@]}"; do
+            echo "   - $bad_arc"
+        done
+        echo "No files were modified."
+        exit 1
+    fi
+
+    echo "-> Input archive test finished in ${input_test_min}m ${input_test_sec}s: $input_test_passed passed, 0 failed."
+    if [[ "$total_files" -eq 1 ]]; then
+        recap_input_test="Passed (1 archive, ${input_test_min}m ${input_test_sec}s)"
+    else
+        recap_input_test="Passed ($total_files archives, ${input_test_min}m ${input_test_sec}s)"
+    fi
 fi
 echo ""
+
+# Pre-launch configuration summary (shown in both interactive and -y modes)
+recap_size=$(awk -v b="$total_scan_bytes" 'BEGIN {
+    if (b >= 1073741824) printf "%.2f GiB", b / 1073741824;
+    else printf "%.2f MiB", b / 1048576;
+}')
+if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
+    if [[ "$USE_RAMDISK" -eq 1 ]]; then
+        if [[ "$SAME_RAMDISK_MOUNT" -eq 1 ]]; then
+            recap_storage="Ramdisk target + --ramdisk-dir (same mount: \"$EXTRACTED_ROOT_DIR\")"
+        else
+            recap_storage="Ramdisk target + --ramdisk-dir (\"$EXTRACTED_ROOT_DIR\")"
+        fi
+    else
+        recap_storage="Ramdisk-backed target (\"$TARGET_DIR\")"
+    fi
+elif [[ "$USE_RAMDISK" -eq 1 ]]; then
+    recap_storage="Disk + --ramdisk-dir (\"$EXTRACTED_ROOT_DIR\")"
+else
+    recap_storage="Disk (\"$TARGET_DIR\")"
+fi
+if [[ "$extra_total_kb" -gt 0 ]]; then
+    extra_total_hundredths=$(( (extra_total_kb * 100 + 524288) / 1048576 ))
+    printf -v extra_total_gib "%d.%02d" $(( extra_total_hundredths / 100 )) $(( extra_total_hundredths % 100 ))
+    if (( env_ram_hundredths + sevenz_ram_hundredths + extra_total_hundredths == min_usable_hundredths )); then
+        ram_eq_op="="
+    else
+        ram_eq_op="~"
+    fi
+    recap_env_ram="${env_ram_gib} GiB (required usable RAM: ${env_ram_gib} + ${sevenz_ram_gib} + ${extra_total_gib} ${ram_eq_op} ${min_usable_gib} GiB)"
+else
+    if (( env_ram_hundredths + sevenz_ram_hundredths == min_usable_hundredths )); then
+        ram_eq_op="="
+    else
+        ram_eq_op="~"
+    fi
+    recap_env_ram="${env_ram_gib} GiB (required usable RAM: ${env_ram_gib} + ${sevenz_ram_gib} ${ram_eq_op} ${min_usable_gib} GiB)"
+fi
+recap_base_local=$(format_tz_date "$base_archive_epoch" '%Y-%m-%d %H:%M:%S (UTC%:z)')
+recap_base_utc=$(date -u -d "@$base_archive_epoch" +'%Y-%m-%d %H:%M:%S UTC')
+if [[ "$USE_REDUMP_DAT" -eq 1 ]]; then
+    recap_redump="Enabled (DAT version: $REDUMP_DAT_VERSION)"
+else
+    recap_redump="Disabled"
+fi
+if [[ "$RUN_OUTPUT_TEST" -eq 1 ]]; then
+    recap_output_test="Enabled (7z t)"
+else
+    recap_output_test="Disabled"
+fi
+
+echo "--------------------------------------------------"
+echo "Run Configuration Summary:"
+if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
+    echo "  - Mode:                Validation only (no files will be modified)"
+fi
+echo "  - Target directory:    \"$TARGET_DIR\""
+echo "  - Archives to process: $total_files ($recap_size total)"
+echo "  - Storage mode:        $recap_storage"
+echo "  - Compression:         LZMA2 (-md=512m, -mmt=$COMPRESSION_THREADS; 7z RAM <= ${sevenz_ram_gib} GiB, -mmemuse=${SEVENZ_MEMUSE_MIB}m)"
+echo "  - Environment RAM:     $recap_env_ram"
+echo "  - Base timestamp:      $recap_base_local [$recap_base_utc]"
+echo "  - Redump verification: $recap_redump"
+echo "  - Duplicate handling:  $duplicate_summary"
+echo "  - Display hash:        $CHECKSUM_ALGO"
+echo "  - Output archive test: $recap_output_test"
+echo "  - Input archive test:  $recap_input_test"
+echo "--------------------------------------------------"
+echo ""
+
+# Stop here without modifying any files when --validate-only is active
+if [[ "$VALIDATE_ONLY" -eq 1 ]]; then
+    print_validate_only_report "normal"
+    exit 0
+fi
 
 # Final launch prompt
 if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+    ensure_log_tmp_dir
     echo "-> Non-interactive mode (-y): Starting batch operation..."
 else
-    read -r -p "Everything set. Do you want to launch the task? (Y/n) [default: Y]: " launch_confirm || abort_on_eof
-    case "$launch_confirm" in
-        [nN][oO]|[nN])
-            echo "Operation aborted by user."
-            echo ""
-            exit 0
-            ;;
-        *)
-            echo "Starting batch operation..."
-            ;;
-    esac
+    if ask_yn "Everything set. Do you want to launch the task? (Y/n) [default: Y]: " y; then
+        ensure_log_tmp_dir
+        echo "Starting batch operation..."
+    else
+        echo "Operation aborted by user."
+        echo ""
+        exit 0
+    fi
 fi
 echo ""
+
+# Execute deferred filesystem preparations now that launch is confirmed
+if [[ "${#skipped_duplicates[@]}" -gt 0 ]]; then
+    if [[ ( -e "$SKIPPED_DIR" || -L "$SKIPPED_DIR" ) && ! -d "$SKIPPED_DIR" ]]; then
+        echo "Error: Skipped archives path \"$SKIPPED_DIR\" already exists and is not a directory. Please remove or rename it before relaunching this script."
+        exit 1
+    fi
+    if [[ ! -d "$SKIPPED_DIR" ]]; then
+        mkdir -p "$SKIPPED_DIR"
+        echo "-> Created directory: \"$SKIPPED_DIR\""
+    fi
+    for dup_f in "${skipped_duplicates[@]}"; do
+        mv -f "$dup_f" "$SKIPPED_DIR/"
+    done
+    if [[ "${#skipped_duplicates[@]}" -eq 1 ]]; then
+        echo "-> Moved 1 duplicate archive to \"$SKIPPED_DIR\"."
+    else
+        echo "-> Moved ${#skipped_duplicates[@]} duplicate archives to \"$SKIPPED_DIR\"."
+    fi
+fi
+
+if [[ "$need_create_games_dir" -eq 1 ]]; then
+    if [[ ( -e "$GAMES_DIR" || -L "$GAMES_DIR" ) && ! -d "$GAMES_DIR" ]]; then
+        echo "Error: Output path \"$GAMES_DIR\" already exists and is not a directory. Please remove or rename it before relaunching this script."
+        exit 1
+    fi
+    if [[ ! -d "$GAMES_DIR" ]]; then
+        mkdir -p "$GAMES_DIR"
+        created_games_dir=1
+        echo "-> Created directory: \"$GAMES_DIR\""
+    fi
+fi
 
 # ==============================================================================
 # Batch Execution Loop
@@ -1837,8 +3049,8 @@ total_new_bytes=0
 
 # Shared base options for 7z ultra-compression passes
 SEVENZ_BASE_OPTS=(
-    -t7z -m0=LZMA2 -mmt=8 -mmemuse=p90 -mx9 -md=256m -mfb=256 -mqs=on
-    -sccUTF-8 -bb0 -bse0 -bsp1 -snh -snl -mtm=on -mtc=off -mta=off
+    -t7z -m0=LZMA2 -mmt="$COMPRESSION_THREADS" -mx9 -md=512m -mfb=256 -mmc=256 -mqs=on
+    -sccUTF-8 -bb0 -bse0 -bsp1 -snl -mtm=on -mtc=off -mta=off
 )
 
 # Create temporary staging root directories for extracted files and newly compressed archives
@@ -1885,7 +3097,7 @@ for file in "${archive_files[@]}"; do
         if [[ -n "$rel_p" && -n "$file_m" ]]; then
             file_methods["$rel_p"]="$file_m"
         fi
-    done < <(7z l -slt -sccUTF-8 -- "$file" | awk '
+    done < <(7z l -t7z -slt -p -sccUTF-8 -- "$file" | awk '
         BEGIN { header_done = 0; path = ""; method = ""; }
         { sub(/\r$/, ""); }
         /^----------/ { header_done = 1; next; }
@@ -1928,10 +3140,12 @@ for file in "${archive_files[@]}"; do
     fi
     mkdir "$ext_dir"
     active_ext_dir="$ext_dir"
+    ensure_log_tmp_dir
     extract_start=$(date +%s)
-    extract_log="$ext_dir/.extract_progress.log"
+    extract_log="$LOG_TMP_DIR/extract_progress.log"
+    : > "$extract_log"
 
-    7z x -aos -bsp1 -sccUTF-8 -o"$ext_dir" -- "$file" > "$extract_log" 2>&1 &
+    7z x -t7z -p -aos -bsp1 -sccUTF-8 -mmemuse="${SEVENZ_MEMUSE_MIB}m" -o"$ext_dir" -- "$file" > "$extract_log" 2>&1 &
     extract_pid=$!
     active_pid="$extract_pid"
 
@@ -1943,15 +3157,10 @@ for file in "${archive_files[@]}"; do
             kill -9 "$extract_pid" 2>/dev/null || true
             wait "$extract_pid" 2>/dev/null || true
             active_pid=""
+            rm -f "$extract_log"
             fail_game
         fi
-        pct="0"
-        if [[ -f "$extract_log" ]]; then
-            parsed_pct=$(tail -c 256 "$extract_log" 2>/dev/null | grep -oE '[0-9]{1,3}%' | tail -n 1 | tr -d '%' || true)
-            if [[ -n "$parsed_pct" ]]; then
-                pct="$parsed_pct"
-            fi
-        fi
+        pct=$(parse_7z_percent "$extract_log")
         now=$(date +%s)
         elapsed=$((now - extract_start))
         printf "\r   Progress: %3d%% | Elapsed time: %02dm %02ds" "$pct" $((elapsed / 60)) $((elapsed % 60))
@@ -1960,9 +3169,14 @@ for file in "${archive_files[@]}"; do
 
     if ! wait "$extract_pid" 2>/dev/null; then
         active_pid=""
+        extract_err=$(extract_7z_error "$extract_log")
         rm -f "$extract_log"
         printf "\r\033[K"
-        fail_game "-> ERROR: Extraction failed for \"$base_name.7z\" (corrupt archive or insufficient disk space)."
+        if [[ -n "$extract_err" ]]; then
+            fail_game "-> ERROR: Extraction failed for \"$base_name.7z\" ($extract_err)."
+        else
+            fail_game "-> ERROR: Extraction failed for \"$base_name.7z\" (corrupt archive or insufficient disk space)."
+        fi
     fi
     active_pid=""
     rm -f "$extract_log"
@@ -1971,6 +3185,7 @@ for file in "${archive_files[@]}"; do
     extract_duration=$((extract_end - extract_start))
     printf "\r\033[K"
     printf -- "-> Extraction finished in %dm %ds\n" $((extract_duration / 60)) $((extract_duration % 60))
+    drop_file_cache "$file"
 
     # Pre-calculate hashes and gather file info for extracted files with a live elapsed timer before printing the list.
     # Surviving files are hashed once across all 4 algorithms and cached for Step 6; redundant .txt files are hashed with CHECKSUM_ALGO.
@@ -2172,7 +3387,7 @@ for file in "${archive_files[@]}"; do
         # Run bchunk inside the staging folder using a dedicated single-track CUE descriptor for Track 01
         # so multi-BIN CUE sheets (where Track 02 resets INDEX to 00:02:00) never truncate Track 01
         (
-            cd "$ext_dir"
+            cd -- "$ext_dir"
             {
                 printf 'FILE "%s" BINARY\n' "$(basename "$bin_file")"
                 printf '  TRACK 01 %s\n' "$track1_mode"
@@ -2327,12 +3542,12 @@ for file in "${archive_files[@]}"; do
 
     {
         echo ""
-        echo "This archive was created using ps2_archive_cleanser.sh (v1.0.0-2026-11-09) Copyright (c) 2026 zencatalyst."
+        echo "This archive was created using ps2_archive_cleanser.sh (v2.5.9-2026-12-13) Copyright (c) 2026 zencatalyst."
         echo ""
         echo "$redump_status_line"
         echo ""
         echo ""
-        echo "Archive: ${base_name}.7z"
+        echo "Archive: \"${base_name}.7z\""
         echo "BOOT2:   ${ps2_boot_exec} (${ps2_boot_raw})"
         echo ""
 
@@ -2342,7 +3557,7 @@ for file in "${archive_files[@]}"; do
                 echo ""
             fi
             idx=$((i * 5))
-            echo "${file_blocks[idx]}"
+            echo "$((i + 1)). \"${file_blocks[idx]}\""
             echo "$table_border"
             printf "| %-10s | %-128s |\n" "Algorithm" "Value"
             echo "$table_border"
@@ -2358,6 +3573,11 @@ for file in "${archive_files[@]}"; do
         echo "Date:       $verif_local_date"
         echo "Date (UTC): $verif_utc_date"
     } > "$verif_file"
+
+    verif_size=$(stat -c %s "$verif_file")
+    if [[ "$verif_size" -gt 131072 ]]; then
+        fail_game "-> ERROR: Generated Verification.txt for \"$base_name.7z\" is $verif_size bytes, exceeding the 128 KiB (131,072 bytes) limit."
+    fi
 
     echo "-> Verification.txt created."
 
@@ -2389,65 +3609,14 @@ for file in "${archive_files[@]}"; do
 
     echo "-> Applied new clean timestamps to Verification.txt and auxiliary files."
 
-    # 8. Recompress using exact ultra-settings with live percentage, elapsed timer, and 99% memory check
-    echo "8. Recompressing with ultra-settings (-m0=LZMA2, -mmt=8, -mx=9, -md=256m, -mfb=256, -ms=16g, -mqs=on)..."
+    # 8. Recompress using exact ultra-settings with unified live progress, elapsed timer, and 99% memory check
+    # Order tiny independent blocks first (Verification.txt, then optional JXL/PDF extras, then core game files)
+    # so 7-Zip never re-copies the multi-gigabyte game block into a temporary archive during later appends
+    echo "8. Recompressing with ultra-settings (-m0=LZMA2, -mmt=$COMPRESSION_THREADS, -mx=9, -md=512m, -mfb=256, -mmc=256, -ms=8g, -mqs=on)..."
     if [[ -e "$new_archive" || -L "$new_archive" ]]; then
         fail_game "-> ERROR: Target staging archive \"$new_archive\" already exists!"
     fi
-    compress_start=$(date +%s)
-    compress_log="$ext_dir/.compress_progress.log"
-    active_new_archive="$new_archive"
 
-    # Pass 1: Compress core game files into new archive (Block 0) inside PROCESSED_ROOT_DIR using exec so compress_pid is the 7z process itself
-    (
-        cd "$ext_dir" && exec 7z a "${SEVENZ_BASE_OPTS[@]}" -ms=16g \
-             -- "$new_archive" "${core_game_relfiles[@]}" > "$compress_log" 2>&1
-    ) &
-    compress_pid=$!
-    active_pid="$compress_pid"
-
-    while kill -0 "$compress_pid" 2>/dev/null; do
-        if ! check_memory_safety; then
-            printf "\r\033[K"
-            echo "-> CRITICAL ERROR: System memory reached 99% capacity!"
-            echo "   Killing compression process to protect system stability."
-            kill -9 "$compress_pid" 2>/dev/null || true
-            wait "$compress_pid" 2>/dev/null || true
-            active_pid=""
-            fail_game
-        fi
-        pct="0"
-        if [[ -f "$compress_log" ]]; then
-            parsed_pct=$(tail -c 256 "$compress_log" 2>/dev/null | grep -oE '[0-9]{1,3}%' | tail -n 1 | tr -d '%' || true)
-            if [[ -n "$parsed_pct" ]]; then
-                pct="$parsed_pct"
-            fi
-        fi
-        now=$(date +%s)
-        elapsed=$((now - compress_start))
-        printf "\r   Progress: %3d%% | Elapsed time: %02dm %02ds" "$pct" $((elapsed / 60)) $((elapsed % 60))
-        sleep 1
-    done
-
-    if ! wait "$compress_pid" 2>/dev/null; then
-        active_pid=""
-        rm -f "$compress_log"
-        printf "\r\033[K"
-        fail_game "-> ERROR: Recompression failed for \"$base_name.7z\"."
-    fi
-    active_pid=""
-    rm -f "$compress_log"
-
-    # Pass 2: Append Verification.txt as a second independent ultra-compressed block
-    if ! (
-        cd "$ext_dir" && exec 7z a "${SEVENZ_BASE_OPTS[@]}" \
-             -- "$new_archive" "Verification.txt" > /dev/null 2>&1
-    ); then
-        printf "\r\033[K"
-        fail_game "-> ERROR: Failed to append Verification.txt to \"$base_name.7z\"."
-    fi
-
-    # Pass 3: Append optional auxiliary files (JXL and PDF) as a third independent ultra-compressed block
     aux_files=()
     while IFS= read -r -d '' aux_f; do
         aux_files+=("${aux_f#"$ext_dir"/}")
@@ -2457,15 +3626,50 @@ for file in "${archive_files[@]}"; do
         aux_files+=("${aux_f#"$ext_dir"/}")
     done < <(find "$ext_dir" -type f -iname "*.pdf" -print0 | sort -z -V)
 
+    pass_verif_bytes=$(stat -c %s "$verif_file")
+    pass_aux_bytes=0
+    for rel_aux in "${aux_files[@]}"; do
+        pass_aux_bytes=$(( pass_aux_bytes + $(stat -c %s "$ext_dir/$rel_aux") ))
+    done
+    pass_game_bytes=0
+    for rel_core in "${core_game_relfiles[@]}"; do
+        pass_game_bytes=$(( pass_game_bytes + $(stat -c %s "$ext_dir/$rel_core") ))
+    done
+
+    total_compress_bytes=$(( pass_verif_bytes + pass_aux_bytes + pass_game_bytes ))
+    completed_compress_bytes=0
+    last_overall_pct=0
     if [[ ${#aux_files[@]} -gt 0 ]]; then
-        if ! (
-            cd "$ext_dir" && exec 7z a "${SEVENZ_BASE_OPTS[@]}" \
-                 -- "$new_archive" "${aux_files[@]}" > /dev/null 2>&1
-        ); then
-            printf "\r\033[K"
-            fail_game "-> ERROR: Failed to append auxiliary files to \"$base_name.7z\"."
-        fi
+        total_compress_passes=3
+        game_pass_num=3
+    else
+        total_compress_passes=2
+        game_pass_num=2
     fi
+
+    ensure_log_tmp_dir
+    compress_start=$(date +%s)
+    compress_log="$LOG_TMP_DIR/compress_progress.log"
+    active_new_archive="$new_archive"
+
+    # Pass 1: Compress Verification.txt into new archive (Block 0) inside PROCESSED_ROOT_DIR
+    run_compress_pass 1 "$total_compress_passes" "manifest" "$pass_verif_bytes" \
+        "-> ERROR: Failed to compress Verification.txt into \"$base_name.7z\"." \
+        "${SEVENZ_BASE_OPTS[@]}" -- "$new_archive" "Verification.txt"
+
+    # Pass 2 (optional): Append auxiliary files (JXL and PDF) as a second independent ultra-compressed block
+    if [[ ${#aux_files[@]} -gt 0 ]]; then
+        run_compress_pass 2 "$total_compress_passes" "extras" "$pass_aux_bytes" \
+            "-> ERROR: Failed to append auxiliary files to \"$base_name.7z\"." \
+            "${SEVENZ_BASE_OPTS[@]}" -- "$new_archive" "${aux_files[@]}"
+    fi
+
+    # Final Pass: Append core game files as an independent 8 GiB solid ultra-compressed block
+    run_compress_pass "$game_pass_num" "$total_compress_passes" "game" "$pass_game_bytes" \
+        "-> ERROR: Recompression failed for \"$base_name.7z\"." \
+        "${SEVENZ_BASE_OPTS[@]}" -ms=8g -- "$new_archive" "${core_game_relfiles[@]}"
+
+    rm -f "$compress_log"
 
     compress_end=$(date +%s)
     compress_duration=$((compress_end - compress_start))
@@ -2484,7 +3688,9 @@ for file in "${archive_files[@]}"; do
         echo "--- New CRCs ---"
         awk '{print "  " $0}' <<< "$new_crc"
         echo "Leaving extracted files in \"$ext_dir\" and archive in \"$new_archive\" for you to inspect."
-        if [[ "$USE_RAMDISK" -eq 1 ]]; then
+        if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
+            echo "Note: Extracted files in \"$ext_dir\" and archive \"$new_archive\" are on the ramdisk and will continue to occupy system RAM until removed."
+        elif [[ "$USE_RAMDISK" -eq 1 ]]; then
             echo "Note: Extracted files in \"$ext_dir\" are on the ramdisk and will continue to occupy system RAM until removed."
         fi
         active_ext_dir=""
@@ -2495,53 +3701,46 @@ for file in "${archive_files[@]}"; do
     echo "-> Verification Success! CRCs match perfectly:"
     awk '{print "  [CRC32] " $0}' <<< "$new_crc"
 
-    # Verify the final compression format
-    final_method=$(7z l -slt -sccUTF-8 -- "$new_archive" | awk '{ sub(/\r$/, ""); } /^Method = LZMA2:/ { if (!printed) { val = $0; sub(/^Method = /, "", val); print val; printed = 1 } }')
-    if [[ "$final_method" != "LZMA2:28" ]]; then
-        echo "⚠️  ALERT: Archive compressed using $final_method instead of LZMA2:28"
-        echo "   (This is normal if the extracted game files are smaller than 256 MiB)"
+    # Verify the final compression format of the core disc image (.iso or .bin)
+    final_method=$(7z l -t7z -slt -sccUTF-8 -- "$new_archive" | awk '
+        BEGIN { header_done = 0; is_disc = 0; }
+        { sub(/\r$/, ""); }
+        /^----------/ { header_done = 1; next; }
+        header_done && /^Path = / {
+            p = $0;
+            sub(/^Path = /, "", p);
+            is_disc = (tolower(p) ~ /\.(iso|bin)$/) ? 1 : 0;
+        }
+        header_done && is_disc && /^Method = / {
+            val = $0;
+            sub(/^Method = /, "", val);
+            print val;
+            exit;
+        }
+    ')
+    if [[ "$final_method" != "LZMA2:29" ]]; then
+        echo "⚠️  ALERT: Archive compressed using $final_method instead of LZMA2:29"
+        echo "   (This is normal if the extracted game files are 384 MiB or smaller)"
     fi
 
-    # Sub-step: Run 7z t archive integrity test if requested
-    if [[ "$RUN_INTEGRITY_TEST" -eq 1 ]]; then
-        echo "-> Archive integrity test (7z t)..."
-        test_start=$(date +%s)
+    # Sub-step: Run 7z t test on newly created (output) archive if requested
+    if [[ "$RUN_OUTPUT_TEST" -eq 1 ]]; then
+        echo "-> Output archive test (7z t)..."
+        run_7z_test "$new_archive"
+        printf -- "-> Testing finished in %dm %ds\n" $((LAST_7Z_TEST_DURATION / 60)) $((LAST_7Z_TEST_DURATION % 60))
 
-        7z t -- "$new_archive" > /dev/null 2>&1 &
-        test_pid=$!
-        active_pid="$test_pid"
-
-        while kill -0 "$test_pid" 2>/dev/null; do
-            if ! check_memory_safety; then
-                printf "\r\033[K"
-                echo "-> CRITICAL ERROR: System memory reached 99% capacity!"
-                echo "   Killing archive integrity test process to protect system stability."
-                kill -9 "$test_pid" 2>/dev/null || true
-                wait "$test_pid" 2>/dev/null || true
-                active_pid=""
-                fail_game
-            fi
-            now=$(date +%s)
-            elapsed=$((now - test_start))
-            printf "\r   Elapsed time: %02dm %02ds" $((elapsed / 60)) $((elapsed % 60))
-            sleep 1
-        done
-
-        test_rc=0
-        wait "$test_pid" 2>/dev/null || test_rc=$?
-        active_pid=""
-
-        test_end=$(date +%s)
-        test_duration=$((test_end - test_start))
-        printf "\r\033[K"
-        printf -- "-> Testing finished in %dm %ds\n" $((test_duration / 60)) $((test_duration % 60))
-
-        if [[ "$test_rc" -eq 0 ]]; then
-            echo "-> Archive integrity test: Passed."
+        if [[ "$LAST_7Z_TEST_RC" -eq 0 ]]; then
+            echo "-> Output archive test: Passed."
         else
-            echo "-> ERROR: Archive integrity test failed for \"$base_name.7z\"!"
+            if [[ -n "$LAST_7Z_TEST_ERR" ]]; then
+                echo "-> ERROR: Output archive test failed for \"$base_name.7z\" ($LAST_7Z_TEST_ERR)!"
+            else
+                echo "-> ERROR: Output archive test failed for \"$base_name.7z\"!"
+            fi
             echo "Leaving extracted files in \"$ext_dir\" and archive in \"$new_archive\" for your inspection."
-            if [[ "$USE_RAMDISK" -eq 1 ]]; then
+            if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
+                echo "Note: Extracted files in \"$ext_dir\" and archive \"$new_archive\" are on the ramdisk and will continue to occupy system RAM until removed."
+            elif [[ "$USE_RAMDISK" -eq 1 ]]; then
                 echo "Note: Extracted files in \"$ext_dir\" are on the ramdisk and will continue to occupy system RAM until removed."
             fi
             active_ext_dir=""
@@ -2568,7 +3767,7 @@ for file in "${archive_files[@]}"; do
 
     mv "$new_archive" "$file"
     active_new_archive=""
-    echo "-> Updated archive in working directory."
+    echo "-> Updated archive in target directory."
 
     rm -rf "$ext_dir"
     active_ext_dir=""
@@ -2576,6 +3775,7 @@ for file in "${archive_files[@]}"; do
 
     mv -f "$file" "$GAMES_DIR/${base_name}.7z"
     echo "-> Moved cleaned archive to \"$GAMES_DIR/$base_name.7z\""
+    drop_file_cache "$GAMES_DIR/${base_name}.7z"
 
     processed_count=$((processed_count + 1))
 
@@ -2585,6 +3785,11 @@ done
 
 # Remove temporary staging root directories once all archives are processed
 cleanup_staging_roots
+
+# Evict the Redump DAT file from the Linux page cache once the batch finishes
+if [[ "$USE_REDUMP_DAT" -eq 1 && -n "$REDUMP_DAT_FILE" ]]; then
+    drop_file_cache "$REDUMP_DAT_FILE"
+fi
 
 # Calculate global execution metrics
 script_end_time=$(date +%s)
