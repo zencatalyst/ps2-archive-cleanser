@@ -41,7 +41,7 @@ missing=()
 for c in 7z rhash bchunk python3 timeout awk sed find; do command -v "$c" >/dev/null || missing+=("$c"); done
 python3 -c 'import pycdlib' 2>/dev/null || missing+=("python3-pycdlib (pip install pycdlib)")
 if [ ${#missing[@]} -gt 0 ]; then echo "Missing requirements: ${missing[*]}" >&2; exit 2; fi
-if [ "${BASH_VERSINFO[0]}" -lt 4 ] || { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then echo "Bash 4.4+ is required (the script under test uses mapfile -d)" >&2; exit 2; fi
+if [ "${BASH_VERSINFO[0]}" -lt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -lt 2 ]; }; then echo "Bash 5.2+ is required (the script under test refuses to run on older versions)" >&2; exit 2; fi
 
 # The work directory must be disk-backed: on a tmpfs the script (correctly) treats the target as a ramdisk, which changes
 # RAM requirements and summary text that the "disk mode" tests check, and page-cache tests cannot work.

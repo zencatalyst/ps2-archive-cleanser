@@ -20,7 +20,7 @@ a = ap.parse_args()
 
 defaults = [(r"ISO 8601", "2020-05-17T12:00:00+09:00"), (r"proceed anyway", "y"), (r"scan for game archives", "y"), (r"[Rr]edump", "y"), (r"[Vv]alidat", ""),
             (r"keep working|working with", "y"), (r"PS2-Games", "y"), (r"timestamp", "n"), (r"new \(output\) archives", "y"), (r"input archive", ""),
-            (r"hash", "1"), (r"launch", "")]
+            (r"hash", "1"), (r"Creator's Note to", ""), (r"Line [0-9]+/15", "DONE"), (r"launch", "")]
 def _rule(x):
     rx, t = x.split("=", 1)
     m = re.match(r"^(.*)#(\d+)$", rx)
@@ -42,7 +42,7 @@ consumed = 0
 prompts = []
 t0 = time.time()
 status = None
-prompt_re = re.compile(r"([^\n]*(?:\[default: [^\]]*\]|\(y/N\)|\(Y/n\))[^\n]*:\s*|[^\n]*Press (?:Enter|ENTER)[^\n]*|[^\n]*Select[^\n]*:\s*|[^\n]*ISO 8601[^\n]*:\s*)$")
+prompt_re = re.compile(r"([^\n]*(?:\[default: [^\]]*\]|\(y/N\)|\(Y/n\))[^\n]*:\s*|[^\n]*Press (?:Enter|ENTER)[^\n]*|[^\n]*Select[^\n]*:\s*|[^\n]*ISO 8601[^\n]*:\s*|[^\n]*Line [0-9]+/15 \(or DONE\):\s*)$")
 while time.time() - t0 < a.timeout:
     r, _, _ = select.select([fd], [], [], 0.3)
     if r:

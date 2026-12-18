@@ -14,7 +14,7 @@ Turns a folder of `.7z` PS2 dumps into a highly compressed, consistent, verified
 ![Platform](https://img.shields.io/badge/platform-Linux-informational?logo=linux&logoColor=white)
 ![ShellCheck](https://img.shields.io/badge/ShellCheck-clean-brightgreen)
 
-[Features](#-features) · [Quick start](#-quick-start) · [Converting to .7z](#-converting-other-formats-or-folders-to-7z) · [How it works](#%EF%B8%8F-how-it-works) · [Options](#%EF%B8%8F-options) · [Safety](#%EF%B8%8F-safety-and-what-gets-changed) · [Testing](#-testing) · [FAQ](#-troubleshooting)
+[Features](#-features) · [Quick start](#-quick-start) · [Converting to .7z](#-converting-other-formats-or-folders-to-7z) · [How it works](#%EF%B8%8F-how-it-works) · [Options](#%EF%B8%8F-options) · [Completion](#%EF%B8%8F-bash-completion) · [Safety](#%EF%B8%8F-safety-and-what-gets-changed) · [Testing](#-testing) · [FAQ](#-troubleshooting)
 
 </div>
 
@@ -22,21 +22,21 @@ Turns a folder of `.7z` PS2 dumps into a highly compressed, consistent, verified
 
 ## ✨ Features
 
-- **Aggressive, extraction-friendly recompression.** LZMA2 with 4 compression threads by default (configurable from `4` to `32` in even steps via `--compression-threads`), a 512 MiB dictionary (512 MiB parallel chunks), `-mfb=256`, and `-mmc=256`. All valid even thread counts (`4`–`32`) produce bit-identical archives. Every archive is built with 2 or 3 independent internal blocks (`Verification.txt`, optional `.jxl`/`.pdf` extras, and the core disc image block), so `7zip`, PeaZip, and similar tools can decompress in parallel (up to 9 threads on DVD-5 and 16 on DVD-9) with a large speed-up over single-threaded LZMA archives, and extract manifests or extras without reading the game block.
+- **Aggressive, extraction-friendly recompression.** LZMA2 (`-mmf=bt4`) with 4 compression threads by default (configurable from `4` to `32` in even steps via `--compression-threads`), a 512 MiB dictionary (512 MiB parallel chunks), `-mfb=256`, and `-mmc=256`. All valid even thread counts (`4`–`32`) produce bit-identical archives. Every archive is built with 2 or 3 independent internal blocks (`Verification.txt`, optional `.jxl`/`.pdf` extras, and the core disc image block), so `7zip`, PeaZip, and similar tools can decompress in parallel (up to 9 threads on DVD-5 and 16 on DVD-9) with a large speed-up over single-threaded LZMA archives, and extract manifests or extras without reading the game block.
 - **Strict input validation.** Accepts only single-volume, unencrypted `.7z` archives. Enforces a flat root directory, matching base file names (including multi-track `Name (Track n).bin` layouts), valid CUE `FILE` references, exact sector alignment (2048-byte ISO or 2352-byte raw BIN), and PS2 size/count caps (up to 100 input files / 99 non-`.txt` files, 8,152 MiB ISO, 808 MiB combined BIN tracks, 39.875 MiB combined `.jxl`/`.pdf` extras, and 8,192 MiB total uncompressed size).
 - **Real PS2 disc checks.** Inspects the disc filesystem for a root `SYSTEM.CNF`, a `BOOT2 = cdrom0:` entry, and the target boot executable inside the image.
 - **Two-stage [Redump](http://redump.org/) verification.** Drop a Redump PS2 `.dat` file next to your archives and the script checks name, size, and CRC32 *before* extraction, then name, size, and SHA-1 on the extracted discs.
-- **Embedded manifest.** Generates a `Verification.txt` (capped at 128 KiB) recording the BOOT2 executable, Redump verification status, and CRC32, SHA-1, SHA-512, and SHA3-512 checksums for every surviving file.
+- **Embedded manifest & Creator's Note.** Generates a `Verification.txt` (capped at 128 KiB) containing a 100-column Creator's Note box (optional custom note or `-`), the BOOT2 executable, Redump verification status, and CRC32, SHA-1, SHA-512, and SHA3-512 checksums for every surviving file.
 - **Consistent timestamps.** Disc files keep their original ISO-9660 mastering date in UTC, and outer archives and auxiliary files are stamped in a neat, predictable sequence.
 - **Dry-run validation and input testing.** `--validate-only` runs full setup and Stage 1 validation without modifying any files, and `--input-archives-test` runs a read-only `7z t` across all remaining input archives before launch.
 - **Safe by design.** Every new archive is CRC-compared against the original and, by default, tested with `7z t` before replacing anything. Output folder creation and duplicate moves are deferred until launch is confirmed, `7zip` progress logs stay isolated in a private temp directory, and Ctrl-C cleans up after itself.
-- **Interactive or unattended.** Walk through guided prompts with a pre-launch Run Configuration Summary, or run a whole library with `-y` from a script or cron job.
+- **Interactive or unattended (with Bash completion).** Walk through guided prompts with a pre-launch Run Configuration Summary, run a whole library with `-y` from a script or cron job, and use `completions/ps2_archive_cleanser.sh` for tab completion.
 - **Flexible targeting and ramdisk staging.** Point to any folder with `-d` / `--target-dir`, stage extractions in memory with `--ramdisk-dir`, or run directly on a ramdisk-backed target directory with automatic RAM budgeting (`--ram-usage-guide`, `--env-ram-usage`).
 
 ## 🚀 Quick start
 
 > [!CAUTION]
-> **`v1.0.0` is deprecated** due to critical bugs and should not be used. Upgrade to `v2.5.9-2026-12-13` or later.
+> **`v1.0.0` is deprecated** due to critical bugs and should not be used. Upgrade to `v2.6.1-2026-12-17` or later.
 
 ```bash
 # 1. Get the script
@@ -64,14 +64,14 @@ If `-d` / `--target-dir` is omitted, the script operates on the **current workin
 
 | Requirement | Notes |
 | :--- | :--- |
-| **Linux** | Uses `/proc/meminfo` and standard Linux/POSIX utilities (`date`, `stat`, `find`, `xargs`, `sort`, `df`, `dd`, `mktemp`). Requires **GNU `coreutils` or `uutils` `coreutils`** (BusyBox `date` lacks `%:z` and ISO 8601 offset parsing, so minimal BusyBox systems such as Alpine need `coreutils` installed). BusyBox `sed`/`grep` on `musl` are supported. |
-| **Bash 5.2 or newer** | Tested with Bash `5.2` and `5.3`. |
-| **[7zip](https://www.7-zip.org/) (`7z`) 25.01 or newer** | Tested with `7zip` `25.01`–`26.06`. |
+| **Linux + GNU or `uutils` `coreutils`** | Uses `/proc/meminfo` and standard Linux utilities (`date`, `stat`, `sort`, `find`, `xargs`, `df`, `touch`, `mktemp`, `dd`, `grep`, `tr`, `tail`, `cut`, `mv`, `rm`, `rmdir`, `mkdir`, `basename`, `sync`, `sleep`). Requires **GNU `coreutils` or `uutils` `coreutils`**—BusyBox `sort` (rejects `-k2,2V`) and BusyBox `date` (lacks `%:z` and ISO 8601 offset parsing) are **not** supported, so minimal BusyBox systems such as Alpine need the `coreutils` package installed. BusyBox `awk` and `grep` on `musl` are supported (`sed` is not used by the script). |
+| **Bash 5.2 or newer** *(hard minimum)* | Enforced at startup (`Bash <ver> detected; Bash 5.2 or newer is required.`). Distributions shipping Bash 5.1 (such as Ubuntu 22.04 and RHEL 9) are refused. Tested with Bash `5.2` and `5.3`. |
+| **[7zip](https://www.7-zip.org/) (`7z`) 23.01 or newer** *(hard minimum)* | Enforced at startup (`7z version <M.m> detected; 7zip 23.01 or newer is required.`), rejecting legacy `p7zip`. Full suite verified with `7zip` `25.01`–`26.06` (`23.01` also verified in quick-mode runs). |
 | **[RHash](https://github.com/rhash/RHash) (`rhash`)** | Computes CRC32, SHA-1, SHA-512, and SHA3-512 checksums. |
 | **[bchunk](http://he.fi/bchunk/) (`bchunk`)** | Used to inspect BIN/CUE CD images. |
 | **`awk`** | `gawk`, `mawk`, and BusyBox `awk` are all verified. |
 
-Install these dependencies from your distribution's package repositories so that `7z`, `bchunk`, `rhash`, and `awk` are available on your `PATH`. The script checks for all four at startup and lists every missing command at once.
+Install these dependencies from your distribution's package repositories so they are available on your `PATH`. At startup—before touching the target directory—the script checks for all **24 required external commands** (`7z`, `bchunk`, `rhash`, `awk`, `date`, `stat`, `sort`, `find`, `xargs`, `df`, `touch`, `mktemp`, `dd`, `grep`, `tr`, `tail`, `cut`, `mv`, `rm`, `rmdir`, `mkdir`, `basename`, `sync`, `sleep`) along with the Bash `5.2+` and `7zip` `23.01+` version floors, listing every missing command and version error together in one message.
 
 ### Hardware
 
@@ -172,30 +172,55 @@ Do **not** click **Convert** on the folder itself—that places the folder insid
 ```mermaid
 flowchart TD
     A["📦 Input .7z archives<br/>(target directory)"] --> B["🔍 Stage 1 Validation<br/>encryption · layout · names · caps · Redump pre-flight"]
-    B --> C["⚙️ Setup & Optional Input Test<br/>duplicates · timestamps · hash · optional 7z t · Run Summary"]
+    B --> C["⚙️ Setup & Optional Input Test<br/>duplicates · timestamps · hash · note · optional 7z t · Summary"]
     C --> D["1–2 · Read original CRCs & methods"]
     D --> E["3 · Extract & hash<br/>(disk or ramdisk)"]
     E --> F["4–5 · Clean .txt · verify PS2 disc<br/>SYSTEM.CNF · BOOT2 · mastering date"]
     F --> G["6–7 · Redump SHA-1 · Verification.txt<br/>+ timestamp alignment"]
-    G --> H["8 · 2- to 3-pass LZMA2 recompression<br/>manifest → extras → game (512 MiB dict, -mmc=256)"]
+    G --> H["8 · 2- to 3-pass LZMA2 recompression<br/>manifest → extras → game (512 MiB, -mmf=bt4, -mmc=256)"]
     H --> I["9 · Verify<br/>CRC comparison + LZMA2:29 check + optional 7z t"]
     I --> J["10 · Stamp & move<br/>→ PS2-Games/"]
 ```
 
 | Step | What happens |
 | :---: | :--- |
-| **Setup** | Checks system CPU/RAM/storage guards, lists `.7z` archives (with numbered multi-line alignment and notices for ignored symlinks or non-`.7z`/split files), runs Stage 1 validation (encryption, flat root, names, caps, Redump CRC32 pre-flight), resolves duplicates, confirms options, optionally runs read-only `7z t` on remaining input archives, and prints the **Run Configuration Summary**. With `--validate-only`, exits cleanly here without modifying any files. |
+| **Setup** | Checks all 24 required commands and Bash/7zip version floors, runs system CPU/RAM/storage guards, lists `.7z` archives (with numbered multi-line alignment and notices for ignored symlinks or non-`.7z`/split files), runs Stage 1 validation (encryption, flat root, names, caps, Redump CRC32 pre-flight), resolves duplicates, confirms options (including optional Creator's Note), optionally runs read-only `7z t` on remaining input archives, and prints the **Run Configuration Summary** (with a Creator's Note preview box when set). With `--validate-only`, exits cleanly here without modifying any files. |
 | **1–2** | Reads original compression methods and CRC32s of every non-`.txt` file in the archive. |
 | **3** | Extracts the archive (with `-mmemuse` memory cap, live progress, and 99% memory guard) and computes hashes once for all surviving files, displaying the chosen hash (`SHA-1` by default). |
 | **4** | Removes redundant `.txt` files. |
 | **5** | Verifies the PS2 disc structure (2048-byte ISO / 2352-byte BIN sectors, CUE references, root `SYSTEM.CNF`, `BOOT2 = cdrom0:`, and target executable) and reads the internal ISO-9660 mastering date. |
-| **6** | With a Redump DAT: verifies filename, size, and SHA-1 of the extracted disc images. Writes `Verification.txt` (capped at 128 KiB). |
+| **6** | With a Redump DAT: verifies filename, size, and SHA-1 of the extracted disc images. Writes `Verification.txt` (including the 100-column Creator's Note box; capped at 128 KiB). |
 | **7** | Stamps `Verification.txt` and any `.jxl`/`.pdf` files sequentially. |
-| **8** | Recompresses in 2 to 3 independent passes (`Verification.txt` → optional `.jxl`/`.pdf` extras → core disc files with `-ms=8g`) using `-t7z -m0=LZMA2 -mmt=<N> -mx9 -md=512m -mfb=256 -mmc=256 -mqs=on -sccUTF-8 -bb0 -bse0 -bsp1 -snl -mtm=on -mtc=off -mta=off`. Ordering tiny blocks first avoids re-copying multi-GiB game blocks during appends. |
+| **8** | Recompresses in 2 to 3 independent passes (`Verification.txt` → optional `.jxl`/`.pdf` extras → core disc files with `-ms=8g`) using `-t7z -m0=LZMA2 -mmf=bt4 -mmt=<N> -mx9 -md=512m -mfb=256 -mmc=256 -mqs=on -sccUTF-8 -bb0 -bse0 -bsp1 -snl -mtm=on -mtc=off -mta=off`. Ordering tiny blocks first avoids re-copying multi-GiB game blocks during appends. |
 | **9** | Compares every CRC32 against the original, checks that the disc image used `LZMA2:29` (prints an alert if a different method was used, which is normal for games 384 MiB or smaller), and (by default) runs `7z t` with live progress on the new archive. |
 | **10** | Stamps the archive, replaces the original, cleans up staging, moves the result to `PS2-Games/`, evicts it from the Linux page cache, and prints a before/after size comparison. |
 
 At the end you get an Execution Summary with the total time spent, archives processed, and total library size before and after.
+
+### `Verification.txt` & Creator's Note
+
+Every archive contains a generated `Verification.txt` header with a 100-column **Creator's Note** box directly above the Redump verification line.
+
+- **Formatting rules:** Up to **15 lines**, each at most **90 printable ASCII characters** (`0x20`–`0x7E`) after expanding tabs (`	`) to 4 spaces and stripping trailing spaces. Leading and trailing blank lines are trimmed automatically. In interactive mode, enter lines one by one (press Enter for a blank line, or type `DONE` on its own line to finish early).
+- **Default box** (when no Creator's Note is provided):
+
+```text
+****************************************************************************************************
+| Creator's Note: -                                                                                |
+****************************************************************************************************
+```
+
+- **Custom box** (shown as a preview under the Run Configuration Summary before launch):
+
+```text
+****************************************************************************************************
+| Creator's Note:                                                                                  |
+|                                                                                                  |
+|    Dumped from original retail disc and verified against Redump.                                 |
+|                                                                                                  |
+|        Archivist: zencatalyst                                                                    |
+****************************************************************************************************
+```
 
 ### Timestamps
 
@@ -227,6 +252,8 @@ Run `./ps2_archive_cleanser.sh --help` for the full text. All options below **ex
 | `--input-archives-test`<br>`--no-input-archives-test` | Enable or disable a read-only `7z t` test on all remaining input archives during setup before launch. Tests every remaining archive and lists all failures before exiting. | disabled |
 | `--validate-only` | Run setup and Stage 1 validation, print the Run Configuration Summary and multi-line `Passed` / `Not checked` report, and exit without modifying any files. Combine with `--input-archives-test` to also test input archive integrity. | off |
 | `--display-hash <SHA-1\|SHA-512\|SHA3-512>` | Hash algorithm shown for extracted files in Step 3. Also accepts `--display-hash=<value>`, or `1`/`2`/`3`. | `SHA-1` |
+| `--creator-note <TEXT>` | Add a line to the Creator's Note box in `Verification.txt` (repeatable up to 15 times; max 90 printable ASCII characters per line after tab expansion to 4 spaces; pass `''` for a blank line; leading/trailing blank lines trimmed). Also accepts `--creator-note=<TEXT>`. Mutually exclusive with `--creator-note-file`. | none |
+| `--creator-note-file <FILE>` | Read the Creator's Note for `Verification.txt` from a plain-text file (max 15 lines, max 90 printable ASCII characters per line after tab expansion, max 64 KiB). Also accepts `--creator-note-file=<FILE>`. Mutually exclusive with `--creator-note`. | none |
 | `-d`, `--target-dir <DIR>` | Directory containing your `.7z` game archives (defaults to the current working directory). Works in interactive **and** `-y` mode. | current directory |
 | `--ramdisk-dir <DIR>` | Extract into `<DIR>/temporary-extracted-archives` on a `tmpfs`/`ramfs` mount. Works in interactive **and** `-y` mode. | off |
 | `--compression-threads <N>` | LZMA2 compression thread count (`-mmt`): even integer from `4` to `32`. Works in interactive **and** `-y` mode. All valid values produce bit-identical archives; also scales `-mmemuse`. | `4` |
@@ -244,6 +271,9 @@ Run `./ps2_archive_cleanser.sh --help` for the full text. All options below **ex
 
 # Unattended run, custom base timestamp (with timezone), SHA-512 shown in Step 3
 ./ps2_archive_cleanser.sh -y -t 2020-03-04T00:00:00+09:00 --display-hash SHA-512 -d ~/ps2-archives
+
+# Embed a multi-line Creator's Note (or pass --creator-note-file note.txt)
+./ps2_archive_cleanser.sh -y -t first -d ~/ps2-archives   --creator-note "Dumped from original retail disc."   --creator-note ""   --creator-note "    Archivist: zencatalyst"
 
 # Reprocess archives that already exist in PS2-Games/, skip Step 9 7z t test
 ./ps2_archive_cleanser.sh -y -t first --overwrite-existing --no-output-archives-test -d ~/ps2-archives
@@ -271,9 +301,31 @@ Without `-y`, the script walks you through a guided sequence of prompts (re-prom
 | 8 | Which hash to display (`1`–`3`)? | `1` (SHA-1) |
 | 9 | Perform `7z t` on the new (output) archives? | Yes |
 | 10 | Run `7z t` on the remaining input archives now (read-only)? | No |
-| 11 | *(after Run Configuration Summary)* Everything set. Launch the task? | Yes |
+| 11 | Add a Creator's Note to `Verification.txt`? *(if yes, prompts `Line 1/15`–`15/15 (or DONE)`)* | No |
+| 12 | *(after Run Configuration Summary and optional Creator's Note preview)* Everything set. Launch the task? | Yes |
 
 On systems below the recommended thresholds, extra *"Do you want to proceed anyway?"* warnings appear at startup (CPU threads `< 4`, usable RAM, free target space `< 24.00 GiB`, and with `--ramdisk-dir`, free ramdisk space `< 8.50 GiB`), all defaulting to **No**.
+
+## ⌨️ Bash completion
+
+`completions/ps2_archive_cleanser.sh` provides Bash tab completion for all CLI flags (queried dynamically from the script so they stay in sync) and option values: `-t`/`--timestamp` (`first`), `--display-hash` (`SHA-1`, `SHA-512`, `SHA3-512`, `1`–`3`), `--compression-threads` (even `4`–`32`), `--env-ram-usage` (`512m`, `1g`, `2g`, `3g`, `4g`, `8g`), directory paths for `-d`/`--target-dir` and `--ramdisk-dir`, and file paths for `--creator-note-file` (supporting both `--opt val` and `--opt=val` forms).
+
+**Install for autoloading** (when `ps2_archive_cleanser.sh` is on your `PATH`, e.g., `~/.local/bin`):
+
+```bash
+# User-local
+mkdir -p ~/.local/share/bash-completion/completions
+cp completions/ps2_archive_cleanser.sh ~/.local/share/bash-completion/completions/ps2_archive_cleanser.sh
+
+# Or system-wide
+sudo install -Dm644 completions/ps2_archive_cleanser.sh /usr/share/bash-completion/completions/ps2_archive_cleanser.sh
+```
+
+**Or source directly in `~/.bashrc`** (required if you invoke `./ps2_archive_cleanser.sh` from a cloned repository rather than via `PATH`):
+
+```bash
+source /path/to/ps2-archive-cleanser/completions/ps2_archive_cleanser.sh
+```
 
 ## 🛡️ Safety and what gets changed
 
@@ -300,18 +352,18 @@ On systems below the recommended thresholds, extra *"Do you want to proceed anyw
 | Code | Meaning |
 | :-: | :--- |
 | `0` | Success, nothing to do, `--validate-only` passed, or you declined a prompt. |
-| `1` | Error: invalid options, failed validation/verification/guard, unreadable `TMPDIR`, or EOF at a prompt. |
+| `1` | Error: invalid options, missing/outdated dependencies, failed validation/verification/guard, unreadable `TMPDIR`, or EOF at a prompt. |
 | `130` | Interrupted (Ctrl-C, `SIGTERM`, or `SIGHUP`); cleanup was performed. |
 
 All script output goes to **stdout**, so progress lines and messages stay in order.
 
 ## 🧪 Testing
 
-This repository includes an automated black-box regression suite in [`test-suite/`](test-suite/README.md) (19 suites covering static checks, CLI contracts, RAM calculations, Step 8 compression layout, signals, memory guard, prompts, duplicates, `--validate-only`, discovery/rounding, `--input-archives-test`, diagnostics, and size/count caps). It generates small synthetic PS2 disc images on the fly and runs the real `ps2_archive_cleanser.sh` with real `7z`, `rhash`, and `bchunk` (no game data is included).
+This repository includes an automated black-box regression suite in [`test-suite/`](test-suite/README.md) (22 suites covering static checks, CLI contracts, dependencies/versions, Bash completion, Creator's Note, RAM calculations, Step 8 compression layout, signals, memory guard, prompts, duplicates, `--validate-only`, discovery/rounding, `--input-archives-test`, diagnostics, and size/count caps). It generates small synthetic PS2 disc images on the fly and runs the real `ps2_archive_cleanser.sh` with real `7z`, `rhash`, and `bchunk` (no game data is included; keep `completions/ps2_archive_cleanser.sh` in its repository path so the completion suite runs).
 
 **Additional dependencies for `test-suite/`** (install from your distribution's repositories or `pip`):
 - `python3` and `pycdlib` (`python3-pycdlib` / `pip install pycdlib`) — required to build synthetic PS2 ISOs.
-- `shellcheck` *(optional)* — static lint check (skipped if absent).
+- `shellcheck` *(optional)* — static lint check on both scripts (skipped if absent).
 - `unshare` with mount-namespace permission *(optional)* — used to simulate `/proc/meminfo` for RAM-model and memory-guard tests (skipped if unavailable).
 
 Run from the repository root:
@@ -331,18 +383,25 @@ See [`test-suite/README.md`](test-suite/README.md) for full details, options (`-
 
 ### Verified environments
 
-The full regression suite (`1,007 passed, 0 failed, 0 skipped`) passes across six Linux distributions with `7zip` `25.01`–`26.06`:
+The full regression suite (`1,228 passed, 0 failed, 0 skipped`) passes across six Linux distributions with `7zip` `25.01`–`26.06` (`23.01` also verified in quick-mode runs):
 
-| Distribution | Bash | `awk` | Coreutils | `sed` | `7zip` | Time zone tested |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Alpine Linux 3.24** (`musl`) | 5.3.9 | BusyBox `awk` *(also `gawk` 5.3.2)* | GNU 9.11 | BusyBox | 26.01 | `America/Los_Angeles` |
-| **Debian 13** (trixie) | 5.2.37 | `mawk` 1.3.4 | GNU 9.7 | GNU 4.9 | 25.01 | `America/New_York` |
-| **Arch Linux** | 5.3.20 | `gawk` 5.4.1 | GNU 9.12 | GNU 4.10 | 26.06 | host default |
-| **openSUSE Tumbleweed** | 5.3.20 | `gawk` 5.4.2 | GNU 9.12 | GNU 4.10 | 26.04 | host default |
-| **Ubuntu 26.04.1** | 5.3.9 | `mawk` 1.3.4 | `uutils` 0.10.0 | GNU 4.9 | 26.00 | host default |
-| **Fedora 44** | 5.3.9 | `gawk` 5.3.2 | GNU | GNU | 26.06 | `Asia/Tokyo` |
+| Distribution | Bash | `awk` | Coreutils | `7zip` | Time zone tested |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Alpine Linux 3.24** (`musl`) | 5.3.9 | BusyBox `awk` | GNU 9.11 | 26.01 | `America/Los_Angeles` |
+| **Debian 13** (trixie) | 5.2.37 | `mawk` 1.3.4 | GNU 9.7 | 25.01 | `America/New_York` |
+| **openSUSE Tumbleweed** | 5.3.20 | `gawk` 5.4.2 | GNU 9.12 | 26.04 | host default (`UTC+03:30`) |
+| **Arch Linux** | 5.3.20 | `gawk` 5.4.1 | GNU 9.12 | 26.06 | host default (`UTC+03:30`) |
+| **Ubuntu 26.04.1** | 5.3.9 | `mawk` 1.3.4 | `uutils` 0.10.0 | 26.00 | host default (`UTC+03:30`) |
+| **Fedora 44** | 5.3.9 | `gawk` 5.3.2 | GNU 9.10 | 26.06 | `Asia/Tokyo` |
 
 ## 🧯 Troubleshooting
+
+<details>
+<summary><b>"Bash … detected; Bash 5.2 or newer is required" or "7z version … detected; 7zip 23.01 or newer is required"</b></summary>
+
+The script requires Bash `5.2+` (older distros shipping Bash `5.1` such as Ubuntu 22.04 or RHEL 9 are refused) and modern `7zip` `23.01+` (legacy `p7zip` `16.02` is refused). Upgrade the package, or run the script inside an up-to-date Linux container (such as Fedora, Debian 13, Ubuntu 26.04, Arch, openSUSE Tumbleweed, or Alpine with `coreutils`).
+
+</details>
 
 <details>
 <summary><b>"Found an existing file or directory at …/temporary-extracted-archives"</b></summary>
@@ -402,11 +461,11 @@ The script creates a private `0700` temp directory under `${TMPDIR:-/tmp}` for `
 
 ## 🤝 Contributing
 
-Bug reports and pull requests are welcome. The script is ShellCheck-clean and covered by `test-suite/`, so please verify changes before opening a PR:
+Bug reports and pull requests are welcome. Both scripts are ShellCheck-clean and covered by `test-suite/`, so please verify changes before opening a PR:
 
 ```bash
-shellcheck ps2_archive_cleanser.sh
-bash -n ps2_archive_cleanser.sh
+shellcheck ps2_archive_cleanser.sh completions/ps2_archive_cleanser.sh
+bash -n ps2_archive_cleanser.sh completions/ps2_archive_cleanser.sh
 ./test-suite/run-tests.sh --full
 ```
 
@@ -420,7 +479,7 @@ This project does not download or distribute game content; it only processes arc
 
 Copyright © 2026 zencatalyst.
 
-Both `ps2_archive_cleanser.sh` and `test-suite/` are released under the **GNU General Public License, version 2 or later** (`GPL-2.0-or-later`). See [`LICENSE`](LICENSE) and `./ps2_archive_cleanser.sh --version` for the full notice.
+`ps2_archive_cleanser.sh`, `completions/ps2_archive_cleanser.sh` (both tagged `# SPDX-License-Identifier: GPL-2.0-or-later`), and `test-suite/` are released under the **GNU General Public License, version 2 or later** (`GPL-2.0-or-later`). See [`LICENSE`](LICENSE) and `./ps2_archive_cleanser.sh --version` for the full notice.
 
 ## 🙏 Acknowledgements
 

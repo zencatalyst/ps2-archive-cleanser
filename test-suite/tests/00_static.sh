@@ -26,3 +26,10 @@ le "--ram-usage-guide max width <= 77 columns" 77 "$("$BASH_BIN" "$SCRIPT" --ram
 le "--ram-usage-guide table width <= 76 columns" 76 "$("$BASH_BIN" "$SCRIPT" --ram-usage-guide | grep '^[|+]' | width)"
 eq "no 'single-file' wording (a game archive holds several files; the word is 'single-volume')" 0 "$(grep -c 'single-file' "$SCRIPT")"
 eq "no markdown link syntax in the script (URLs are plain text)" 0 "$(grep -cE '\]\(https?://|\[https?://' "$SCRIPT")"
+eq "SPDX license identifier on line 2 of the script" "# SPDX-License-Identifier: GPL-2.0-or-later" "$(sed -n 2p "$SCRIPT")"
+COMPF="$(dirname "$SCRIPT")/completions/ps2_archive_cleanser.sh"
+if [ -r "$COMPF" ]; then
+  check "completion script: bash -n" "$BASH_BIN" -n "$COMPF"
+  eq "completion script: SPDX license identifier on line 2" "# SPDX-License-Identifier: GPL-2.0-or-later" "$(sed -n 2p "$COMPF")"
+  if command -v shellcheck >/dev/null 2>&1; then check "completion script: ShellCheck is clean" shellcheck "$COMPF"; else skip "completion script: ShellCheck is clean" "shellcheck is not installed"; fi
+else skip "completion script checks" "no completions/ps2_archive_cleanser.sh next to the script"; fi

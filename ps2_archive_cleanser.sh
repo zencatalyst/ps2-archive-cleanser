@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
 
-# ps2_archive_cleanser.sh (v2.5.9-2026-12-13 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment.
+# ps2_archive_cleanser.sh (v2.6.1-2026-12-17 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment.
 
 set -euo pipefail
 avail_locales=$(locale -a 2>/dev/null || true)
@@ -265,8 +266,9 @@ print_help() {
     echo "  verification: a fast pre-flight check (filename, size, and CRC32) before"
     echo "  extraction, followed by a full cryptographic check (filename, size, and"
     echo "  SHA-1) of the extracted disc images. A newly generated Verification.txt"
-    echo "  manifest recording the BOOT2 executable, Redump verification status, and"
-    echo "  CRC32, SHA-1, SHA-512, and SHA3-512 checksums is embedded into each archive."
+    echo "  manifest recording an optional Creator's Note, the BOOT2 executable, Redump"
+    echo "  verification status, and CRC32, SHA-1, SHA-512, and SHA3-512 checksums is"
+    echo "  embedded into each archive."
     echo ""
     echo "- Internal disc files (.iso, .bin) are stamped in UTC to their original"
     echo "  ISO-9660 mastering timestamp (with .cue sheets staggered +1 second later)."
@@ -321,6 +323,15 @@ print_help() {
     echo "  --display-hash <SHA-1|SHA-512|SHA3-512>"
     echo "      Select the hash algorithm displayed for extracted files in Step 3"
     echo "      (default with -y: 'SHA-1')."
+    echo "  --creator-note <TEXT>"
+    echo "      Add a line to the Creator's Note box in Verification.txt (repeatable up"
+    echo "      to 15 times; each line max 90 printable ASCII characters after expanding"
+    echo "      tabs to 4 spaces; pass '' for a blank line; leading/trailing blank lines"
+    echo "      are trimmed). Mutually exclusive with '--creator-note-file'."
+    echo "  --creator-note-file <FILE>"
+    echo "      Read the Creator's Note for Verification.txt from a plain-text file"
+    echo "      (max 15 lines, max 90 printable ASCII characters per line after tab"
+    echo "      expansion, max 64 KiB). Mutually exclusive with '--creator-note'."
     echo "  -d, --target-dir <DIR>"
     echo "      Specify the directory containing your .7z game archives (defaults to the"
     echo "      current working directory). Can be used in both interactive and"
@@ -400,7 +411,7 @@ print_help() {
 
 print_version() {
     echo ""
-    echo "ps2_archive_cleanser.sh v2.5.9-2026-12-13"
+    echo "ps2_archive_cleanser.sh v2.6.1-2026-12-17"
     echo "Copyright (c) 2026, zencatalyst."
     echo "Repository: https://github.com/zencatalyst/ps2-archive-cleanser"
     echo ""
@@ -536,10 +547,35 @@ print_ram_usage_guide() {
     echo ""
 }
 
-# Pre-scan for --help/-h, --version/-v, or --ram-usage-guide
+print_complete_flags() {
+    printf '%s\n' \
+        -h --help \
+        -v --version \
+        --ram-usage-guide \
+        -y --yes \
+        -t --timestamp \
+        --redump-verification --no-redump-verification \
+        --skip-existing --overwrite-existing \
+        --output-archives-test --no-output-archives-test \
+        --input-archives-test --no-input-archives-test \
+        --validate-only \
+        --display-hash \
+        --creator-note --creator-note-file \
+        -d --target-dir \
+        --ramdisk-dir \
+        --compression-threads \
+        --env-ram-usage \
+        --force-with-risks
+}
+
+# Pre-scan for --_complete-flags, --help/-h, --version/-v, or --ram-usage-guide
 show_ram_guide=0
 for arg in "$@"; do
     case "$arg" in
+        --_complete-flags)
+            print_complete_flags
+            exit 0
+            ;;
         --help|-h)
             print_help
             exit 0
@@ -591,6 +627,12 @@ CLI_INPUT_TEST_MODE=""
 VALIDATE_ONLY=0
 CLI_DISPLAY_HASH="SHA-1"
 CLI_DISPLAY_HASH_SET=0
+CLI_CREATOR_NOTE_SET=0
+CLI_CREATOR_NOTE_FILE=""
+CLI_CREATOR_NOTE_FILE_SET=0
+CREATOR_NOTE_LINES=()
+VALIDATED_NOTE_LINE=""
+VALIDATED_NOTE_LEN=0
 USE_TARGET_DIR=0
 CLI_TARGET_DIR=""
 TARGET_DIR=""
@@ -632,6 +674,101 @@ parse_compression_threads_arg() {
         exit 1
     fi
     COMPRESSION_THREADS="$val"
+}
+
+# Validate and normalize a single Creator's Note line:
+#   - strips a single trailing CR, expands tabs to 4 spaces, strips trailing spaces
+#   - enforces printable ASCII (0x20-0x7E) strictly under C locale
+#   - enforces max 90 columns after tab expansion
+# Returns: 0 = valid (sets VALIDATED_NOTE_LINE & VALIDATED_NOTE_LEN), 1 = invalid chars, 2 = > 90 columns
+validate_creator_note_line() {
+    local line="${1%$'\r'}"
+    local old_lc="${LC_ALL:-}"
+
+    line="${line//$'\t'/    }"
+    while [[ "$line" == *" " ]]; do
+        line="${line% }"
+    done
+
+    LC_ALL=C
+    if [[ ! "$line" =~ ^[[:print:]]*$ ]]; then
+        LC_ALL="$old_lc"
+        return 1
+    fi
+    LC_ALL="$old_lc"
+
+    VALIDATED_NOTE_LEN="${#line}"
+    if [[ "$VALIDATED_NOTE_LEN" -gt 90 ]]; then
+        return 2
+    fi
+
+    VALIDATED_NOTE_LINE="$line"
+    return 0
+}
+
+# Trim leading and trailing blank lines from CREATOR_NOTE_LINES
+finalize_creator_note_lines() {
+    local total="${#CREATOR_NOTE_LINES[@]}"
+    local first=0 last=$((total - 1)) i
+    local -a trimmed=()
+
+    if [[ "$total" -eq 0 ]]; then
+        return 0
+    fi
+
+    while [[ "$first" -le "$last" && -z "${CREATOR_NOTE_LINES[first]}" ]]; do
+        first=$((first + 1))
+    done
+    while [[ "$last" -ge "$first" && -z "${CREATOR_NOTE_LINES[last]}" ]]; do
+        last=$((last - 1))
+    done
+
+    if [[ "$first" -gt "$last" ]]; then
+        CREATOR_NOTE_LINES=()
+        return 0
+    fi
+
+    for (( i=first; i<=last; i++ )); do
+        trimmed+=("${CREATOR_NOTE_LINES[i]}")
+    done
+    CREATOR_NOTE_LINES=("${trimmed[@]}")
+}
+
+# Print the 100-column Creator's Note ASCII box (always 3 lines with '-' when empty)
+print_creator_note_box() {
+    local border note_line
+    border=$(printf '%.0s*' {1..100})
+    echo "$border"
+    if [[ "${#CREATOR_NOTE_LINES[@]}" -eq 0 ]]; then
+        printf "| %-96s |\n" "Creator's Note: -"
+    else
+        printf "| %-96s |\n" "Creator's Note:"
+        printf "| %-96s |\n" ""
+        for note_line in "${CREATOR_NOTE_LINES[@]}"; do
+            printf "|    %-90s    |\n" "$note_line"
+        done
+    fi
+    echo "$border"
+}
+
+add_cli_creator_note_line() {
+    local raw_val="$1"
+    local note_rc=0
+
+    if [[ "${#CREATOR_NOTE_LINES[@]}" -ge 15 ]]; then
+        echo "Error: Option '--creator-note' can be specified at most 15 times (max 15 lines)."
+        echo "Use --help for usage information."
+        exit 1
+    fi
+    validate_creator_note_line "$raw_val" || note_rc=$?
+    if [[ "$note_rc" -eq 1 ]]; then
+        echo "Error: Invalid characters in '--creator-note' line $(( ${#CREATOR_NOTE_LINES[@]} + 1 )). Only printable ASCII characters (0x20-0x7E) and tabs are allowed (pass one line per '--creator-note')."
+        exit 1
+    elif [[ "$note_rc" -eq 2 ]]; then
+        echo "Error: '--creator-note' line $(( ${#CREATOR_NOTE_LINES[@]} + 1 )) is ${VALIDATED_NOTE_LEN} columns wide after tab expansion (maximum allowed is 90 columns)."
+        exit 1
+    fi
+    CREATOR_NOTE_LINES+=("$VALIDATED_NOTE_LINE")
 }
 
 while [[ $# -gt 0 ]]; do
@@ -769,6 +906,61 @@ while [[ $# -gt 0 ]]; do
             parse_display_hash_arg "${1#*=}"
             shift
             ;;
+        --creator-note)
+            if [[ "$CLI_CREATOR_NOTE_FILE_SET" -eq 1 ]]; then
+                echo "Error: Cannot specify both '--creator-note' and '--creator-note-file'."
+                exit 1
+            fi
+            if [[ $# -lt 2 ]]; then
+                echo "Error: Option '--creator-note' requires an argument (<TEXT>)."
+                echo "Use --help for usage information."
+                exit 1
+            fi
+            used_option_flags+=("--creator-note")
+            CLI_CREATOR_NOTE_SET=1
+            add_cli_creator_note_line "$2"
+            shift 2
+            ;;
+        --creator-note=*)
+            if [[ "$CLI_CREATOR_NOTE_FILE_SET" -eq 1 ]]; then
+                echo "Error: Cannot specify both '--creator-note' and '--creator-note-file'."
+                exit 1
+            fi
+            used_option_flags+=("--creator-note")
+            CLI_CREATOR_NOTE_SET=1
+            add_cli_creator_note_line "${1#*=}"
+            shift
+            ;;
+        --creator-note-file)
+            if [[ "$CLI_CREATOR_NOTE_SET" -eq 1 ]]; then
+                echo "Error: Cannot specify both '--creator-note' and '--creator-note-file'."
+                exit 1
+            fi
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
+                echo "Error: Option '--creator-note-file' requires an argument (<FILE>)."
+                echo "Use --help for usage information."
+                exit 1
+            fi
+            used_option_flags+=("--creator-note-file")
+            CLI_CREATOR_NOTE_FILE_SET=1
+            CLI_CREATOR_NOTE_FILE="$2"
+            shift 2
+            ;;
+        --creator-note-file=*)
+            if [[ "$CLI_CREATOR_NOTE_SET" -eq 1 ]]; then
+                echo "Error: Cannot specify both '--creator-note' and '--creator-note-file'."
+                exit 1
+            fi
+            CLI_CREATOR_NOTE_FILE="${1#*=}"
+            if [[ -z "$CLI_CREATOR_NOTE_FILE" ]]; then
+                echo "Error: Option '--creator-note-file' requires a non-empty argument (<FILE>)."
+                echo "Use --help for usage information."
+                exit 1
+            fi
+            used_option_flags+=("--creator-note-file")
+            CLI_CREATOR_NOTE_FILE_SET=1
+            shift
+            ;;
         -d|--target-dir)
             if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
                 echo "Error: Option '$1' requires an argument (<DIR>)."
@@ -861,6 +1053,99 @@ if [[ "$NON_INTERACTIVE" -eq 1 && -z "$CLI_TIMESTAMP_MODE" ]]; then
     exit 1
 fi
 
+# ==============================================================================
+# Required Dependencies & Version Check
+# ==============================================================================
+dep_errors=()
+if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 2) )); then
+    dep_errors+=("Bash ${BASH_VERSION:-unknown} detected; Bash 5.2 or newer is required.")
+fi
+
+missing_deps=()
+for cmd in 7z bchunk rhash awk date stat sort find xargs df touch mktemp dd grep tr tail cut mv rm rmdir mkdir basename sync sleep; do
+    if ! command -v "$cmd" &> /dev/null; then
+        missing_deps+=("$cmd")
+    fi
+done
+
+if command -v 7z &> /dev/null; then
+    sevenz_banner=$(7z 2>&1 || true)
+    sevenz_ver_regex='7-[Zz]ip[[:space:]]+(\([^)]*\)[[:space:]]+|\[[^]]*\][[:space:]]+)*([0-9]+)\.([0-9]+)'
+    if [[ "$sevenz_banner" =~ $sevenz_ver_regex ]]; then
+        sevenz_maj=$(( 10#${BASH_REMATCH[2]} ))
+        sevenz_min=$(( 10#${BASH_REMATCH[3]} ))
+        if (( sevenz_maj < 23 || (sevenz_maj == 23 && sevenz_min < 1) )); then
+            dep_errors+=("7z version ${BASH_REMATCH[2]}.${BASH_REMATCH[3]} detected; 7zip 23.01 or newer is required.")
+        fi
+    else
+        dep_errors+=("Could not determine 7z version; 7zip 23.01 or newer is required.")
+    fi
+fi
+
+if [[ "${#missing_deps[@]}" -gt 0 || "${#dep_errors[@]}" -gt 0 ]]; then
+    if [[ "${#missing_deps[@]}" -gt 0 ]]; then
+        if [[ "${#missing_deps[@]}" -eq 1 ]]; then
+            echo "Error: The following required command was not found:"
+        else
+            echo "Error: The following required commands were not found:"
+        fi
+        for cmd in "${missing_deps[@]}"; do
+            case "$cmd" in
+                7z)  echo "  - 7z (package: 7zip)" ;;
+                awk) echo "  - awk (package: gawk or mawk)" ;;
+                *)   echo "  - $cmd" ;;
+            esac
+        done
+    fi
+    for dep_err in "${dep_errors[@]}"; do
+        echo "Error: $dep_err"
+    done
+    echo "Please install or upgrade the required dependencies before launching the ps2_archive_cleanser.sh script."
+    exit 1
+fi
+
+# Validate Creator's Note CLI input up front before touching the target directory
+if [[ "$CLI_CREATOR_NOTE_SET" -eq 1 ]]; then
+    finalize_creator_note_lines
+elif [[ "$CLI_CREATOR_NOTE_FILE_SET" -eq 1 ]]; then
+    if [[ ! -e "$CLI_CREATOR_NOTE_FILE" ]]; then
+        echo "Error: Creator's Note file \"$CLI_CREATOR_NOTE_FILE\" does not exist."
+        exit 1
+    fi
+    if [[ ! -f "$CLI_CREATOR_NOTE_FILE" ]]; then
+        echo "Error: Creator's Note path \"$CLI_CREATOR_NOTE_FILE\" is not a regular file."
+        exit 1
+    fi
+    if [[ ! -r "$CLI_CREATOR_NOTE_FILE" ]]; then
+        echo "Error: Creator's Note file \"$CLI_CREATOR_NOTE_FILE\" is not readable (permission denied)."
+        exit 1
+    fi
+    note_file_bytes=$(stat -L -c %s -- "$CLI_CREATOR_NOTE_FILE" 2>/dev/null || echo -1)
+    if [[ ! "$note_file_bytes" =~ ^[0-9]+$ || "$note_file_bytes" -gt 65536 ]]; then
+        echo "Error: Creator's Note file \"$CLI_CREATOR_NOTE_FILE\" exceeds the 64 KiB (65,536 bytes) size limit."
+        exit 1
+    fi
+    note_file_line_num=0
+    while IFS= read -r raw_note_line || [[ -n "$raw_note_line" ]]; do
+        note_file_line_num=$((note_file_line_num + 1))
+        if [[ "$note_file_line_num" -gt 15 ]]; then
+            echo "Error: Creator's Note file \"$CLI_CREATOR_NOTE_FILE\" has more than 15 lines (maximum allowed is 15 lines)."
+            exit 1
+        fi
+        note_rc=0
+        validate_creator_note_line "$raw_note_line" || note_rc=$?
+        if [[ "$note_rc" -eq 1 ]]; then
+            echo "Error: Invalid characters in Creator's Note file \"$CLI_CREATOR_NOTE_FILE\" on line ${note_file_line_num}. Only printable ASCII characters (0x20-0x7E) and tabs are allowed."
+            exit 1
+        elif [[ "$note_rc" -eq 2 ]]; then
+            echo "Error: Line ${note_file_line_num} of Creator's Note file \"$CLI_CREATOR_NOTE_FILE\" is ${VALIDATED_NOTE_LEN} columns wide after tab expansion (maximum allowed is 90 columns)."
+            exit 1
+        fi
+        CREATOR_NOTE_LINES+=("$VALIDATED_NOTE_LINE")
+    done < <(tr '\0' '\001' < "$CLI_CREATOR_NOTE_FILE")
+    finalize_creator_note_lines
+fi
+
 # Validate custom CLI ISO 8601 timestamp up front before touching the filesystem
 if [[ "$CLI_TIMESTAMP_MODE" == "custom" ]]; then
     ts_rc=0
@@ -946,39 +1231,8 @@ if [[ "$USE_RAMDISK" -eq 1 ]]; then
 fi
 
 echo ""
-echo "ps2_archive_cleanser.sh (v2.5.9-2026-12-13 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment."
+echo "ps2_archive_cleanser.sh (v2.6.1-2026-12-17 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment."
 echo ""
-
-# ==============================================================================
-# Required Dependencies Check
-# ==============================================================================
-missing_deps=()
-for cmd in 7z bchunk rhash awk; do
-    if ! command -v "$cmd" &> /dev/null; then
-        missing_deps+=("$cmd")
-    fi
-done
-
-if [[ "${#missing_deps[@]}" -gt 0 ]]; then
-    if [[ "${#missing_deps[@]}" -eq 1 ]]; then
-        echo "Error: The following required command was not found:"
-    else
-        echo "Error: The following required commands were not found:"
-    fi
-    for cmd in "${missing_deps[@]}"; do
-        case "$cmd" in
-            7z)  echo "  - 7z (package: 7zip)" ;;
-            awk) echo "  - awk (package: gawk or mawk)" ;;
-            *)   echo "  - $cmd" ;;
-        esac
-    done
-    if [[ "${#missing_deps[@]}" -eq 1 ]]; then
-        echo "Please install it before launching the ps2_archive_cleanser.sh script."
-    else
-        echo "Please install them before launching the ps2_archive_cleanser.sh script."
-    fi
-    exit 1
-fi
 
 # ==============================================================================
 # Environment Configuration, Memory Budget & Early Notices
@@ -2849,6 +3103,65 @@ else
     fi
 fi
 
+# Prompt for optional Creator's Note embedded in Verification.txt (Default: No)
+echo ""
+if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+    if [[ "$CLI_CREATOR_NOTE_SET" -eq 1 ]]; then
+        if [[ "${#CREATOR_NOTE_LINES[@]}" -eq 0 ]]; then
+            echo "-> Non-interactive mode (--creator-note): Creator's Note: None (empty after trimming blank lines)"
+        elif [[ "${#CREATOR_NOTE_LINES[@]}" -eq 1 ]]; then
+            echo "-> Non-interactive mode (--creator-note): Creator's Note: Enabled (1 line)"
+        else
+            echo "-> Non-interactive mode (--creator-note): Creator's Note: Enabled (${#CREATOR_NOTE_LINES[@]} lines)"
+        fi
+    elif [[ "$CLI_CREATOR_NOTE_FILE_SET" -eq 1 ]]; then
+        if [[ "${#CREATOR_NOTE_LINES[@]}" -eq 0 ]]; then
+            echo "-> Non-interactive mode (--creator-note-file): Creator's Note: None (empty after trimming blank lines)"
+        elif [[ "${#CREATOR_NOTE_LINES[@]}" -eq 1 ]]; then
+            echo "-> Non-interactive mode (--creator-note-file): Creator's Note: Enabled (1 line)"
+        else
+            echo "-> Non-interactive mode (--creator-note-file): Creator's Note: Enabled (${#CREATOR_NOTE_LINES[@]} lines)"
+        fi
+    else
+        echo "-> Non-interactive mode (-y): Creator's Note: None"
+    fi
+else
+    if ask_yn "Do you want to add a Creator's Note to Verification.txt? (y/N) [default: N]: " n; then
+        echo "Enter up to 15 lines (max 90 printable ASCII characters per line; tabs expand to 4 spaces)."
+        echo "Press Enter for a blank line, or type DONE on its own line to finish."
+        CREATOR_NOTE_LINES=()
+        note_line_num=1
+        while [[ "$note_line_num" -le 15 ]]; do
+            IFS= read -r -p "  Line ${note_line_num}/15 (or DONE): " note_input || abort_on_eof
+            if [[ "$note_input" == "DONE" ]]; then
+                break
+            fi
+            note_rc=0
+            validate_creator_note_line "$note_input" || note_rc=$?
+            if [[ "$note_rc" -eq 1 ]]; then
+                echo "Invalid line: only printable ASCII characters (0x20-0x7E) and tabs are allowed. Please re-enter line ${note_line_num}."
+                continue
+            elif [[ "$note_rc" -eq 2 ]]; then
+                echo "Invalid line: ${VALIDATED_NOTE_LEN} columns exceeds the 90-column limit (after tab expansion). Please re-enter line ${note_line_num}."
+                continue
+            fi
+            CREATOR_NOTE_LINES+=("$VALIDATED_NOTE_LINE")
+            note_line_num=$((note_line_num + 1))
+        done
+        finalize_creator_note_lines
+        if [[ "${#CREATOR_NOTE_LINES[@]}" -eq 0 ]]; then
+            echo "-> Creator's Note: None"
+        elif [[ "${#CREATOR_NOTE_LINES[@]}" -eq 1 ]]; then
+            echo "-> Creator's Note: Enabled (1 line)"
+        else
+            echo "-> Creator's Note: Enabled (${#CREATOR_NOTE_LINES[@]} lines)"
+        fi
+    else
+        CREATOR_NOTE_LINES=()
+        echo "-> Creator's Note: None"
+    fi
+fi
+
 # Validate temporary log directory (${TMPDIR:-/tmp}) before running input tests or launching the batch
 # (--validate-only without --input-archives-test never creates logs and does not require TMPDIR)
 if [[ "$VALIDATE_ONLY" -eq 0 || "$RUN_INPUT_TEST" -eq 1 ]]; then
@@ -2962,6 +3275,13 @@ if [[ "$RUN_OUTPUT_TEST" -eq 1 ]]; then
 else
     recap_output_test="Disabled"
 fi
+if [[ "${#CREATOR_NOTE_LINES[@]}" -eq 0 ]]; then
+    recap_creator_note="None"
+elif [[ "${#CREATOR_NOTE_LINES[@]}" -eq 1 ]]; then
+    recap_creator_note="Custom (1 line)"
+else
+    recap_creator_note="Custom (${#CREATOR_NOTE_LINES[@]} lines)"
+fi
 
 echo "--------------------------------------------------"
 echo "Run Configuration Summary:"
@@ -2979,7 +3299,13 @@ echo "  - Duplicate handling:  $duplicate_summary"
 echo "  - Display hash:        $CHECKSUM_ALGO"
 echo "  - Output archive test: $recap_output_test"
 echo "  - Input archive test:  $recap_input_test"
+echo "  - Creator's note:      $recap_creator_note"
 echo "--------------------------------------------------"
+if [[ "${#CREATOR_NOTE_LINES[@]}" -gt 0 ]]; then
+    echo ""
+    echo "Creator's Note Preview (as written to Verification.txt):"
+    print_creator_note_box
+fi
 echo ""
 
 # Stop here without modifying any files when --validate-only is active
@@ -3049,7 +3375,7 @@ total_new_bytes=0
 
 # Shared base options for 7z ultra-compression passes
 SEVENZ_BASE_OPTS=(
-    -t7z -m0=LZMA2 -mmt="$COMPRESSION_THREADS" -mx9 -md=512m -mfb=256 -mmc=256 -mqs=on
+    -t7z -m0=LZMA2 -mmf=bt4 -mmt="$COMPRESSION_THREADS" -mx9 -md=512m -mfb=256 -mmc=256 -mqs=on
     -sccUTF-8 -bb0 -bse0 -bsp1 -snl -mtm=on -mtc=off -mta=off
 )
 
@@ -3542,7 +3868,9 @@ for file in "${archive_files[@]}"; do
 
     {
         echo ""
-        echo "This archive was created using ps2_archive_cleanser.sh (v2.5.9-2026-12-13) Copyright (c) 2026 zencatalyst."
+        echo "This archive was created using ps2_archive_cleanser.sh (v2.6.1-2026-12-17) Copyright (c) 2026 zencatalyst."
+        echo ""
+        print_creator_note_box
         echo ""
         echo "$redump_status_line"
         echo ""
@@ -3612,7 +3940,7 @@ for file in "${archive_files[@]}"; do
     # 8. Recompress using exact ultra-settings with unified live progress, elapsed timer, and 99% memory check
     # Order tiny independent blocks first (Verification.txt, then optional JXL/PDF extras, then core game files)
     # so 7-Zip never re-copies the multi-gigabyte game block into a temporary archive during later appends
-    echo "8. Recompressing with ultra-settings (-m0=LZMA2, -mmt=$COMPRESSION_THREADS, -mx=9, -md=512m, -mfb=256, -mmc=256, -ms=8g, -mqs=on)..."
+    echo "8. Recompressing with ultra-settings (-m0=LZMA2, -mmf=bt4, -mmt=$COMPRESSION_THREADS, -mx=9, -md=512m, -mfb=256, -mmc=256, -ms=8g, -mqs=on)..."
     if [[ -e "$new_archive" || -L "$new_archive" ]]; then
         fail_game "-> ERROR: Target staging archive \"$new_archive\" already exists!"
     fi

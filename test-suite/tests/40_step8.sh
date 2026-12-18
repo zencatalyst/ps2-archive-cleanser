@@ -21,10 +21,10 @@ layout() { # label fixture-dir game-file expected-passes extras(yes|no) referenc
   eq "$label: last pass uses -ms=8g" yes "$(yes_if has "$last" -ms=8g)"
   eq "$label: -ms=8g appears on exactly one pass" 1 "$(printf '%s\n' "$calls" | grep -c -e '-ms=8g')"
   # v2.5.9: -mmc=256 (more match-finder cycles) on every pass; -snh is gone (it does nothing for 7z), -snl (symlinks stay links) is kept
-  eq "$label: every pass uses -mx9 -md=512m -mfb=256 -mmc=256 -mqs=on" "$nb" "$(printf '%s\n' "$calls" | awk '/ -mx9 / && / -md=512m / && / -mfb=256 / && / -mmc=256 / && / -mqs=on /' | wc -l | tr -d ' ')"
+  eq "$label: every pass uses -m0=LZMA2 -mmf=bt4 (pinned) -mx9 -md=512m -mfb=256 -mmc=256 -mqs=on" "$nb" "$(printf '%s\n' "$calls" | awk '/ -m0=LZMA2 / && / -mmf=bt4 / && / -mx9 / && / -md=512m / && / -mfb=256 / && / -mmc=256 / && / -mqs=on /' | wc -l | tr -d ' ')"
   eq "$label: every pass keeps -snl" "$nb" "$(printf '%s\n' "$calls" | grep -c -e ' -snl ')"
   eq "$label: no pass uses -snh" 0 "$(printf '%s\n' "$calls" | grep -c -e '-snh')"
-  out_has "$label: the Step 8 status line lists the same settings" '^8\. Recompressing with ultra-settings \(-m0=LZMA2, -mmt=[0-9]+, -mx=9, -md=512m, -mfb=256, -mmc=256, -ms=8g, -mqs=on\)\.\.\.$'
+  out_has "$label: the Step 8 status line lists the same settings" '^8\. Recompressing with ultra-settings \(-m0=LZMA2, -mmf=bt4, -mmt=[0-9]+, -mx=9, -md=512m, -mfb=256, -mmc=256, -ms=8g, -mqs=on\)\.\.\.$'
   [ "$extras" = yes ] && eq "$label: the middle pass adds the extras" yes "$(yes_if has "$second" .jxl)"
   eq "$label: archive has $nb independent blocks" "$nb" "$(7z l -slt -- "$arc" | awk -F' = ' '/^Blocks = /{print $2; exit}')"
   eq "$label: Verification.txt is in block 0" 0 "$(block_of "$arc" Verification.txt)"
@@ -74,6 +74,20 @@ for sig in INT TERM; do for p in 1 2 3; do
   if python3 "$ROOT/tools/sigrun.py" --script "$SCRIPT" --dir "$d" --wait "cnt:$p" --signal $sig --shim "$SHIMS/7z-fail" --env "BLOCK_PASS=$p" --env "SHIM_CNT=$CNT" > "$WORK/sig.txt" 2>&1; then ok "SIG$sig during pass $p"; else bad "SIG$sig during pass $p" "$(cat "$WORK/sig.txt")"; fi
 done; done
 
+echo "-- the elapsed timers: Step 3 (extraction) and Step 8 each have their own; Step 8 has one timer across all its passes"
+# a slow extraction makes the Step 3 timer show several seconds, so it is ahead of the first Step 8 line (this made the full-mode check flaky)
+mkdir -p "$WORK/slowx"
+# the single quotes are intended: the generated shell script has to see $1 itself
+# shellcheck disable=SC2016
+{ echo '#!/bin/sh'; echo '[ "$1" = x ] && sleep 2.5'; echo "exec \"$REAL_7Z\" \"\$@\""; } > "$WORK/slowx/7z"
+chmod +x "$WORK/slowx/7z"
+d=$(newdir s8_slow "$FIX"/aux/*.7z); PATH="$WORK/slowx:$PATH" run_cleanser "${FAST[@]}" -d "$d"
+eq "slow extraction: run succeeds" 0 "$RC"
+progress_lines "$OUT" > "$WORK/prog2.txt"
+eq "  the Step 3 timer reached at least 2 s" yes "$(yes_if [ "$(grep -a -v 'Pass' "$WORK/prog2.txt" | sed -E 's/.*Elapsed time: ([0-9]+)m ([0-9]+)s.*/\1 \2/' | awk '{t=$1*60+$2; if (t>m) m=t} END{print m+0}')" -ge 2 ])"
+eq "  the Step 8 timer still never decreases" 0 "$(grep -a 'Pass' "$WORK/prog2.txt" | sed -E 's/.*Elapsed time: ([0-9]+)m ([0-9]+)s.*/\1 \2/' | awk '{t=$1*60+$2; if (NR>1 && t<p) b++; p=t} END{print b+0}')"
+eq "  and its passes are labelled in order" "manifest extras game" "$(grep -aoE 'Pass [0-9]/3: [a-z]+' "$WORK/prog2.txt" | awk '{print $3}' | uniq | tr '\n' ' ' | sed 's/ $//')"
+
 if need_full "slow Step 8 checks (progress, real game-pass signals, Step 3 signals, write amplification)"; then
   echo "-- (full) 3-pass run on a 120 MiB game: progress display"
   d=$(newdir s8_big "$FIX"/bigaux/*.7z); : > "$LOG"
@@ -81,7 +95,8 @@ if need_full "slow Step 8 checks (progress, real game-pass signals, Step 3 signa
   eq "big game: run succeeds" 0 "$RC"
   progress_lines "$OUT" > "$WORK/prog.txt"
   eq "progress never decreases" 0 "$(grep -a 'Pass' "$WORK/prog.txt" | sed -E 's/.*Progress: *([0-9]+)%.*/\1/' | awk 'NR>1 && $1<p {b++} {p=$1} END{print b+0}')"
-  eq "elapsed time never decreases" 0 "$(sed -E 's/.*Elapsed time: ([0-9]+)m ([0-9]+)s.*/\1 \2/' "$WORK/prog.txt" | awk '{t=$1*60+$2; if (NR>1 && t<p) b++; p=t} END{print b+0}')"
+  # only the Step 8 lines ('Pass'): Step 3 (extraction) prints "Progress" lines with a timer of its own that starts again at 0
+  eq "Step 8 elapsed time never decreases (one timer across all passes)" 0 "$(grep -a 'Pass' "$WORK/prog.txt" | sed -E 's/.*Elapsed time: ([0-9]+)m ([0-9]+)s.*/\1 \2/' | awk '{t=$1*60+$2; if (NR>1 && t<p) b++; p=t} END{print b+0}')"
   eq "passes are labelled in order manifest, extras, game" "manifest extras game" "$(grep -aoE 'Pass [0-9]/3: [a-z]+' "$WORK/prog.txt" | awk '{print $3}' | uniq | tr '\n' ' ' | sed 's/ $//')"
   le "last displayed percentage is at least 95" 100 "$(grep -a 'Pass' "$WORK/prog.txt" | tail -1 | sed -E 's/.*Progress: *([0-9]+)%.*/\1/')"
   out_lacks "no shell arithmetic/octal errors" "octal|syntax error|unbound variable"

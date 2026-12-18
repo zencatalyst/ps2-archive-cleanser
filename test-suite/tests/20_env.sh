@@ -2,7 +2,7 @@
 . "$ROOT/lib/lib.sh"
 
 echo "-- empty PATH: pure-Bash pre-scan options must not need any external command"
-for a in "--ram-usage-guide" "--ram-usage-guide --env-ram-usage 1g" "-h" "-v"; do
+for a in "--ram-usage-guide" "--ram-usage-guide --env-ram-usage 1g" "-h" "-v" "--_complete-flags"; do
   read -ra args <<< "$a"
   env -i PATH= "$BASH_BIN" "$SCRIPT" "${args[@]}" > "$WORK/e.out" 2> "$WORK/e.err"; rc=$?
   "$BASH_BIN" "$SCRIPT" "${args[@]}" > "$WORK/n.out" 2> /dev/null
