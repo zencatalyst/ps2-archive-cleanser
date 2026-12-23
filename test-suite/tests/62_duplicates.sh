@@ -37,7 +37,6 @@ eq "skip + launch: the duplicate was moved to Skipped-PS2-Game-Archives" yes "$(
 eq "skip + launch: the other game was processed" yes "$(there "$d/PS2-Games/Second Game (USA).7z")"
 eq "skip + launch: the existing archive is still in PS2-Games" yes "$(there "$d/PS2-Games/Test Game (USA).7z")"
 eq "skip + launch: no archive is left in the target directory" 0 "$(ls "$d"/*.7z 2>/dev/null | wc -l)"
-d=$(mkdup dp7); touch -d 2000-01-01 "$d/PS2-Games/Test Game (USA).7z"
 for w in o overwrite; do
   d=$(mkdup dp7); touch -d '2000-01-01 00:00:00 UTC' "$d/PS2-Games/Test Game (USA).7z"; pty "$d" "$WORK/dp7.out" --answer "existing archives=$w"
   eq "'$w' + launch: the existing archive was replaced" no "$([ "$(mt "$d/PS2-Games/Test Game (USA).7z")" = "2000-01-01 00:00:00" ] && echo yes || echo no)"

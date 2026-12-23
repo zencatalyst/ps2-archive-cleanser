@@ -108,7 +108,7 @@ tmpcase nonexistent /nonexistent_ps2ct 1 "${FL[@]}"
 tmpcase regular-file "$WORK/tmp_is_a_file" 1 "${FL[@]}"
 tmpcase dangling-symlink "$WORK/tmp_dangling" 1 "${FL[@]}"
 tmpcase validate-input /nonexistent_ps2ct 1 "${FL[@]}" --validate-only --input-archives-test
-OUT=$OUT; out_lacks "  validate-only + input test: the first archive is not announced" 'Testing input archive \['
+out_lacks "  validate-only + input test: the first archive is not announced" 'Testing input archive \['
 tmpcase validate-only-ok /nonexistent_ps2ct 0 "${FL[@]}" --validate-only
 mkdir -p "$WORK/tmp_slash"; d=$(newdir tz_slash "$FIX"/iso/*.7z); TMPDIR="$WORK/tmp_slash/" run_cleanser "${FL[@]}" --validate-only --input-archives-test -d "$d"
 eq "TMPDIR with a trailing slash works" 0 "$RC"; eq "  and nothing is left in it" 0 "$(find "$WORK/tmp_slash" -mindepth 1 | wc -l | tr -d ' ')"

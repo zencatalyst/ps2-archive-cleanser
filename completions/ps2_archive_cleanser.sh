@@ -11,7 +11,7 @@
 #   source /path/to/ps2-archive-cleanser/completions/ps2_archive_cleanser.sh
 
 _ps2_archive_cleanser_completions() {
-    local cur prev prev2 cmd flags opt val prefix
+    local cur prev prev2 cmd resolved_cmd flags opt val prefix has_eq
     COMPREPLY=()
     cmd="${COMP_WORDS[0]}"
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -28,13 +28,16 @@ _ps2_archive_cleanser_completions() {
     opt=""
     val=""
     prefix=""
+    has_eq=0
     if [[ "$prev" == "=" && "$prev2" == --* ]]; then
         opt="$prev2"
         val="$cur"
+        has_eq=1
     elif [[ "$cur" == --*=* ]]; then
         opt="${cur%%=*}"
         val="${cur#*=}"
         prefix="${opt}="
+        has_eq=1
     else
         opt="$prev"
         val="$cur"
@@ -72,10 +75,27 @@ _ps2_archive_cleanser_completions() {
             ;;
     esac
 
+    # Do not fall through to flag completion after '--bool-flag='
+    if (( has_eq )); then
+        return 0
+    fi
+
     if [[ "$cur" == -* || -z "$cur" ]]; then
+        resolved_cmd="$cmd"
+        if [[ "$resolved_cmd" == \"*\" && ${#resolved_cmd} -ge 2 ]]; then
+            resolved_cmd="${resolved_cmd:1:${#resolved_cmd}-2}"
+        elif [[ "$resolved_cmd" == \'*\' && ${#resolved_cmd} -ge 2 ]]; then
+            resolved_cmd="${resolved_cmd:1:${#resolved_cmd}-2}"
+        fi
+        # shellcheck disable=SC2088  # a literal ~/ is intended: the completion sees the word unexpanded
+        if [[ "$resolved_cmd" == "~/"* ]]; then
+            resolved_cmd="${HOME}/${resolved_cmd#\~/}"
+        fi
+        resolved_cmd="${resolved_cmd//\\ / }"
+
         flags=""
-        if command -v "$cmd" >/dev/null 2>&1; then
-            flags=$("$cmd" --_complete-flags 2>/dev/null) || flags=""
+        if command -v "$resolved_cmd" >/dev/null 2>&1; then
+            flags=$("$resolved_cmd" --_complete-flags 2>/dev/null) || flags=""
         fi
         if [[ -n "$flags" ]]; then
             mapfile -t COMPREPLY < <(compgen -W "$flags" -- "$cur")

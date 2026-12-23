@@ -20,7 +20,6 @@ d=$(newdir gd3 "$FIX"/iso/*.7z); run_cleanser "${FAST[@]}" -d "$d"
 eq "-y success: PS2-Games is created and holds the result" yes "$(there "$d/PS2-Games/Test Game (USA).7z")"
 l1=$(strip < "$OUT" | grep -n 'Starting batch operation' | head -1 | cut -d: -f1); l2=$(strip < "$OUT" | grep -n 'Created directory: ".*PS2-Games"' | head -1 | cut -d: -f1)
 if [ -n "$l1" ] && [ -n "$l2" ] && [ "$l1" -lt "$l2" ]; then ok "-y: the directory is created after 'Starting batch operation'"; else bad "-y: creation happens after the batch starts" "batch=$l1 created=$l2"; fi
-OUT=$WORK/gd3.out; run_cleanser "${FAST[@]}" -d "$d" > /dev/null 2>&1
 
 echo "-- an empty PS2-Games created by this run disappears again on failure"
 d=$(newdir gd4 "$FIX"/iso/*.7z); b=$(snapfiles "$d"); fail1 "$d"

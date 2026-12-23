@@ -12,7 +12,7 @@ script's own output alone.
 
 | Needed | Notes |
 |---|---|
-| Linux, Bash 5.2+, awk, find, coreutils | The script refuses to run on older Bash. GNU coreutils or uutils coreutils are needed (BusyBox `sort` and `date` do not work with the script); awk can be gawk, mawk or BusyBox awk. The full suite also passes with BusyBox `sed`/`grep` on Alpine (musl, with the `coreutils` package installed) and with uutils coreutils and mawk on Ubuntu |
+| Linux, Bash 5.2+, awk, sed, find, coreutils | `sed` is needed by the suite only, not by the script. The script refuses to run on older Bash. GNU coreutils or uutils coreutils are needed (BusyBox `sort` and `date` do not work with the script); awk can be gawk, mawk or BusyBox awk. The full suite also passes with BusyBox `sed`/`grep` on Alpine (musl, with the `coreutils` package installed) and with uutils coreutils and mawk on Ubuntu |
 | `7z` (7-Zip 23.01 to 26.06 tested), `rhash`, `bchunk` | the same tools the script needs |
 | Python 3 + `pycdlib` | `pip install pycdlib` (builds the fake PS2 ISOs) |
 | `shellcheck` | optional; the ShellCheck check is skipped without it |
@@ -64,7 +64,7 @@ issue that is still present, `XPASS` a known issue that no longer reproduces (mo
 | Suite | What it checks |
 |---|---|
 | `static` | `bash -n`, ShellCheck, optional SHA3-512, the 4 version strings agree, no `GB`, no "single-file" wording (the term is "single-volume"), no markdown link syntax in the script, `--help` <= 80 / guide <= 77 columns; the SPDX identifier on line 2 of the script and of the completion script, `bash -n` and ShellCheck on the completion script |
-| `cli` | 19 option-contract rejections, `-d` rejections, pre-scan options, `--compression-threads` overflow/invalid values (both `--opt v` and `--opt=v`), `--env-ram-usage` validation. Each rejection must exit 1 and leave the directory untouched |
+| `cli` | 30 option-contract rejections, `-d` rejections, pre-scan options, `--compression-threads` overflow/invalid values (both `--opt v` and `--opt=v`), `--env-ram-usage` validation. Each rejection must exit 1 and leave the directory untouched |
 | `env` | empty `PATH` (no stderr, identical stdout), locale preamble vs an independent grep, CPU detection ignoring `OMP_NUM_THREADS`/`OMP_THREAD_LIMIT`, batched dependency check |
 | `guide` | every cell of `--ram-usage-guide` (15 rows x 7 cells x 7 `--env-ram-usage` values) against an independent formula |
 | `ram` | the "required usable RAM" the guard prints vs the formula, exact-KiB boundaries of the usable-RAM guard and the free-RAM floor, the `--env-ram-usage >= MemTotal` hard rejection |
@@ -77,13 +77,14 @@ issue that is still present, `XPASS` a known issue that no longer reproduces (mo
 | `gamesdir` | `PS2-Games/` is created only after launch is confirmed; a directory this run created is removed again if it is still empty after a failure or SIGINT/SIGTERM, a pre-existing one never is; fail-fast when the path is a regular file; read-only target directory rejected up front |
 | `validate_only` | `--validate-only`: changes nothing (ctime/mtime of the whole tree plus temp directories) in every scenario, exits like a real run with the same first error line (Redump mismatch, pre-2014 archive, guards, path-is-a-file, staging collision), prints the Mode line and the multi-line closing report ("Passed" / "Not checked" / "No files were modified") for each Redump/input-test combination, and its own report for the all-duplicates case (singular and plural, with Redump on, with the input test), accepts the other `-y` flags, `--help` text |
 | `discovery` | the numbered archive lists (found / already exist / remaining): name and size on separate lines, number width following the archive count, exact MiB/GiB for 0 B, 1 MiB and 1.5 GiB, natural sort order, names with `%`, a leading `-` and non-ASCII characters; one rounding rule (the list and the totals round exactly half-way sizes the same way); a 1300-archive list whose sizes are read in several batches; the notice for ignored files (`.zip`, `.rar`, `.wim`, tar/compressed files, split volumes, singular and plural, both letter cases, a symlink, nothing counted for directories or non-archives) with the README pointer; "No .7z archives found" with the conversion pointer; a real run never touches the ignored files; the `--help` / `--version` wording and URLs |
-| `creator_note` | the optional Creator's Note: every `--creator-note` / `--creator-note-file` rule and message (needs `-y`, mutually exclusive, at most 15 lines, 90 columns with tabs counted as 4, printable ASCII only, 64 KiB file limit, CRLF, NUL, missing/unreadable files, values starting with `-`); the Run Configuration Summary and preview box; the exact 100-column box in `Verification.txt` (default `Creator's Note: -`, custom, from a file, 90-column line, same note for every game of a run); the interactive prompt (default N, rejected lines are asked again, blank lines, `DONE`, 15 lines end by themselves, end of input aborts cleanly) |
+| `creator_note` | the optional Creator's Note: every `--creator-note` / `--creator-note-file` rule and message (needs `-y`, mutually exclusive, at most 15 lines, 90 columns with tabs counted as 4, printable ASCII only, 4 KiB (4,096 bytes) file limit, CRLF, NUL, missing/unreadable files, values starting with `-`, a known option not being swallowed as note text, `-y` reported before a bad character); the Run Configuration Summary and preview box; the exact 100-column box in `Verification.txt` (default `Creator's Note: -`, custom, from a file, 90-column line, a blank row before the bottom border of a custom note, same note for every game of a run); the interactive prompt (default N, rejected lines are asked again, blank lines, `DONE`, 15 lines end by themselves, end of input aborts cleanly) |
 | `dependencies` | the startup dependency check: all 24 commands present, each command missing on its own (singular wording, package hints for `7z` and `awk`), several missing at once in the order of the check, the 7-Zip version read from the banner (22.01, 23.00, 16.02 refused; 23.01 to 26.06 and `7-Zip (z)`/`[64]` forms accepted; unreadable banner refused), when the check runs (before any file system check, after the pure-Bash option errors), pre-scan flags under an empty PATH, the Bash 5.2 check with pretend versions |
-| `completion` | `--_complete-flags` equals the options in `--help` (hidden, one per line, every flag known to the parser); the completion script (`completions/ps2_archive_cleanser.sh` next to the script, skipped when absent) in 27 situations: option prefixes, values of `-t`, `--display-hash`, `--compression-threads`, `--env-ram-usage`, directories and files, `--opt=value` and `--opt = value`, names with spaces, free text options, command found through PATH or by absolute path, unknown command, registration |
+| `completion` | `--_complete-flags` equals the options in `--help` (hidden, one per line, every flag known to the parser); the completion script (`completions/ps2_archive_cleanser.sh` next to the script, skipped when absent) in these situations: option prefixes, values of `-t`, `--display-hash`, `--compression-threads`, `--env-ram-usage`, directories and files, `--opt=value` and `--opt = value`, names with spaces, free text options, command found through PATH or by absolute path, unknown command, registration |
 | `input_test` | `--input-archives-test` and the interactive prompt: every archive is tested and every failure listed, nothing modified, only the remaining archives are tested (skipped duplicates are not, overwritten ones are), `-mmemuse` per `7z t`, SIGINT/SIGTERM mid-test, the 99% memory guard before and during a test, prompt order (hash menu, output test, input test, launch), wording, defaults and re-asking |
 | `diagnostics` | v2.5.1-v2.5.3 features: encrypted archives: header-encrypted ones fail fast on a pty instead of hanging on a password prompt, data-encrypted ones (and archives with a single encrypted extra file) are rejected in Stage 1 before any input test or extraction, real 7-Zip error reasons and their fallbacks, live `Progress:` during `7z t`, every `7z l/t/x` call on an input `.7z` carries `-p`, the private `0700` temp directory for 7-Zip progress logs (removed on success, failure, SIGINT and SIGTERM, never in the staging area), an unusable `TMPDIR` (missing, regular file, dangling symlink, read-only, trailing slash) rejected before anything is touched, a failing `mktemp` (detected before the launch in `-y`, interactive and input-test runs; a declined launch leaves `TMPDIR` untouched), `-t7z` on every call on a `.7z` (real gzip/bzip2/xz/zip/tar files renamed to `.7z` are rejected in Stage 1), and the `Verification.txt` layout |
 | `regression` | interactive run through a pty (prompt order), hashes vs `rhash`, hash menu, Redump match/mismatch, timestamps, duplicate handling, ramdisk modes, staging collision, symlink/relative/`CDPATH` paths, page-cache eviction |
-| `caps` | size and count caps at the exact byte (BIN, extras, file counts; ISO in `--full`) |
+| `caps` | size and count caps at the exact byte (BIN, extras up to 39.50 MiB, 99 `.jxl`/`.pdf`, 99 BIN tracks, 200 files in total, `Verification.txt` between 128 KiB and 512 KiB, 0-byte extras; ISO in `--full`) |
+| `hardening` | v2.7.0 fixes, each with a real run: a read-only input (skipped as root), `.7z`/`.7Z` name collisions, long Creator's Note lines (no hang or crash), wildcard characters in names (including `*`), relative `-d`, `TMPDIR` and `--ramdisk-dir`, the `Z` timestamp suffix, a BOM in `.cue` and a BIN starting with `-`, symlinks inside an archive, the 7-Zip reason for a failed compression pass, an unreadable disc date, ramfs free space, DAT selection by `<version>`, `.jxl`/`.pdf` order and timestamps, an empty `--ramdisk-dir` |
 | `known_issues` | documented weaknesses, reported as `xfail` until fixed (currently none) |
 
 `--full` adds: 120 MiB games (3-pass progress, real game-pass signals, Step 3 signals, names with `%`), all thread
@@ -96,9 +97,11 @@ and the write-amplification measurement that motivates the Step 8 order.
 * `fixtures/` - builds the fake games: ISO, BIN/CUE, game with `.jxl`/`.pdf` extras, two 2004-dated games, and
   (with `--full`) a 120 MiB game. Fixtures are regenerated on every run into a temp directory.
 * `shims/` - `7z-log` (logs every call), `7z-fail` (fail or hang the n-th `7z a`), `7z-tfail` (fail `7z t`),
-  `7z-slowx` (print fake extraction progress), `nproc-gnu` (GNU `nproc` semantics on a pretend machine).
+  `7z-slowx` (print fake extraction progress), `7z-slowt` (a slow `7z t`), `mktemp-fail` (a failing `mktemp`), `nproc-gnu` (GNU `nproc`
+  semantics on a pretend machine). Some suites also write small one-off shims (`7z`, `df`) into the work directory.
 * `tools/` - `sigrun.py` (send SIGINT/SIGTERM at a chosen moment and check the cleanup), `memkill.py` (live
-  memory-guard test), `pty_drive.py` (answer interactive prompts by pattern), `wamp.py` (write amplification).
+  memory-guard test), `pty_drive.py` (answer interactive prompts by pattern), `tmpcheck.py` (the private temp directory), `wamp.py`
+  (write amplification).
 * `collect-diagnostics.sh` - runs the suite and saves everything needed to diagnose a failure (see above).
 * `tests/NN_name.sh` - one file per suite; each is a plain Bash script that sources `lib/lib.sh`.
 
@@ -119,17 +122,20 @@ updating if the script's messages change.
   native Linux filesystem).
 * A runner started in the background has SIGINT ignored, and a shell script cannot trap a signal that was ignored on
   entry. `tools/sigrun.py` resets the dispositions in the child, so the signal tests also work under `nohup`/CI.
-* Timing: the quick suite takes about 5-6 minutes on a single-core, 4 GB VM (less on a real machine); `--full` adds
-  roughly 8-10 minutes and needs a few GiB of free temp space (the 8 GiB ISO cases use sparse files and are stopped
+* Timing: on a single-core, 4 GB VM the quick suite takes about 12 minutes and the `--full` suite about 23 minutes (less
+  on a real machine). `--full` needs a few GiB of free temp space (the 8 GiB ISO cases use sparse files and are stopped
   as soon as Stage 1 has decided).
 
 ## Verified environments
 
-Before the `v2.5.9` release the full suite (1007 checks) passed, with no failures and nothing skipped, in Fedora 44,
-Debian 13 (Bash 5.2, mawk, 7-Zip 25.01), Ubuntu 26.04 (mawk, uutils coreutils), openSUSE Tumbleweed, Alpine Linux 3.24
-(musl libc, BusyBox `awk`/`sed`/`grep`, GNU coreutils installed) and Arch Linux containers, with 7-Zip 25.01 to 26.06
-(7-Zip 23.01 for the quick suite). The suites detect regressions: against older releases of the script the checks fail
-exactly where the behavior or the wording changed.
+For `v2.7.1` the full suite (1,362 checks) passed, with no failures and nothing skipped, in Fedora 44 (Bash 5.3, 7-Zip
+26.06), Debian 13 (Bash 5.2, mawk, 7-Zip 25.01), openSUSE Tumbleweed, Alpine Linux 3.24 (musl libc, BusyBox
+`awk`/`sed`/`grep`, GNU coreutils installed, 7-Zip 26.01) and Arch Linux containers. Ubuntu 26.04 (mawk, uutils
+coreutils 0.10.0) passed all but the invalid-byte check in `hardening`, a bug in that check (uutils `timeout` refuses a
+non-UTF-8 argument); it has been fixed, and a second Ubuntu run passed it (1,361 of 1,362; the one failure was a
+timing-dependent progress check in `step8`, since relaxed). The quick suite also runs with 7-Zip 23.01. The suites
+detect regressions: against older releases of the script the checks fail exactly where the behavior or the wording
+changed.
 
 ## Maintaining
 

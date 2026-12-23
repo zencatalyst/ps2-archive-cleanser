@@ -49,8 +49,8 @@ eq "corrupt duplicate that is skipped: not tested, validation passes (exit 0)" 0
 d=$(newdir it10 "$FIX/bad/Test Game (USA).7z" "$FIX"/iso2/*.7z); mkdir "$d/PS2-Games"; cp "$FIX"/iso/*.7z "$d/PS2-Games/"
 run_cleanser "${IT[@]}" --validate-only --overwrite-existing -d "$d"
 eq "corrupt duplicate that would be overwritten: tested and caught (exit 1)" 1 "$RC"; out_has "  both archives are tested" 'Testing input archive \[2/2\]'
-d=$(newdir it11 "$FIX"/iso/*.7z "$FIX"/iso2/*.7z); mkdir "$d/PS2-Games"; cp "$FIX"/iso/*.7z "$d/PS2-Games/"; b=$(snapall "$d/PS2-Games")
-run_cleanser "${IT[@]}" -d "$d"; eq "archives already in PS2-Games are not tested or touched" "yes" "$([ "$(snapall "$d/PS2-Games" | grep -c 'Test Game')" = 1 ] && echo yes || echo no)"
+d=$(newdir it11 "$FIX"/iso/*.7z "$FIX"/iso2/*.7z); mkdir "$d/PS2-Games"; cp "$FIX"/iso/*.7z "$d/PS2-Games/"; b=$(snapall "$d/PS2-Games" | grep 'Test Game')
+run_cleanser "${IT[@]}" -d "$d"; eq "archives already in PS2-Games are not tested or touched" "$b" "$(snapall "$d/PS2-Games" | grep 'Test Game')"; out_lacks "  the duplicate is not in the input test" 'Testing input archive \[[0-9]+/[0-9]+\]: "Test Game \(USA\)\.7z"'
 
 echo "-- same memory limit as extraction, one 7z t per archive"
 LOG=$WORK/it-7z.log

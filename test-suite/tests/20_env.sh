@@ -44,10 +44,13 @@ out_lacks "8 CPUs + OMP=2 + --compression-threads 6: no oversubscription warning
 cpu_run E TRUE_CPUS=8 -- "${FAST[@]}" --compression-threads 10
 out_has   "8 CPUs + --compression-threads 10: oversubscription warning" "Requested --compression-threads"
 cpu_run F TRUE_CPUS=3 -- --no-redump-verification
+# (no -y: the option contract error comes first, before any CPU check)
+out_has "an option that needs -y, without -y: reported before the CPU check" "requires non-interactive mode"; out_lacks "  so the CPU warning is not shown" "Detected CPU thread count"
 # interactive decline at the CPU prompt (it is the first guard)
 d=$(newdir cpu_i "$FIX"/iso/*.7z); b=$(snapall "$d")
 printf 'n\n' | env TRUE_CPUS=3 PATH="$SHIMS/nproc-gnu:$PATH" "$BASH_BIN" "$SCRIPT" -d "$d" > "$WORK/cpu.out" 2>&1; rc=$?
 eq "3 CPUs, interactive: answering 'n' at the CPU prompt exits 0" 0 "$rc"
+OUT=$WORK/cpu.out; out_has "3 CPUs, interactive: the warning reports 3 and the minimum of 4" "Detected CPU thread count is 3 \\(less than the recommended minimum of 4 threads\\)"
 eq "3 CPUs, interactive: nothing is touched after 'n'" "$b" "$(snapall "$d")"
 # real nproc, whatever this host has
 real=$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc)

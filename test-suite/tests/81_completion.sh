@@ -31,10 +31,12 @@ echo "-- the completion script"
 if [ ! -r "$COMP" ]; then skip "completion function tests" "no completions/ps2_archive_cleanser.sh next to the script"; exit 0; fi
 CD="$WORK/compdir"; rm -rf "$CD"; mkdir -p "$CD/dirA" "$CD/dirB" "$CD/dirC with space"; echo x > "$CD/note.txt"; echo x > "$CD/other.txt"
 cp "$SCRIPT" "$CD/ps2_archive_cleanser.sh"; chmod +x "$CD/ps2_archive_cleanser.sh"
+# a second tree for the command written as ~/..., quoted, or with escaped spaces (kept apart so it does not show up in the directory completions)
+CD2="$WORK/compdir2"; rm -rf "$CD2"; mkdir -p "$CD2/home/bin" "$CD2/dir with space"; cp "$SCRIPT" "$CD2/home/bin/ps2_archive_cleanser.sh"; cp "$SCRIPT" "$CD2/dir with space/ps2_archive_cleanser.sh"; chmod +x "$CD2/home/bin/ps2_archive_cleanser.sh" "$CD2/dir with space/ps2_archive_cleanser.sh"
 # comp <index of the word being completed> <words...>: the completions, one per line, sorted (C locale)
 comp() {
   local idx=$1; shift
-  ( cd "$CD" && IDX=$idx PATH="$CD:$PATH" "$BASH_BIN" -c 'source "$1"; shift; COMP_WORDS=("$@"); COMP_CWORD=$IDX; COMP_LINE="${COMP_WORDS[*]}"; COMP_POINT=${#COMP_LINE}; _ps2_archive_cleanser_completions; [ ${#COMPREPLY[@]} -gt 0 ] && printf "%s\n" "${COMPREPLY[@]}" | LC_ALL=C sort' _ "$COMP" "$@" 2>&1 )
+  ( cd "$CD" && IDX=$idx HOME="$CD2/home" PATH="$CD:$PATH" "$BASH_BIN" -c 'source "$1"; shift; COMP_WORDS=("$@"); COMP_CWORD=$IDX; COMP_LINE="${COMP_WORDS[*]}"; COMP_POINT=${#COMP_LINE}; _ps2_archive_cleanser_completions; [ ${#COMPREPLY[@]} -gt 0 ] && printf "%s\n" "${COMPREPLY[@]}" | LC_ALL=C sort' _ "$COMP" "$@" 2>&1 )
 }
 nl=$'\n'
 eq "an option prefix: --comp" "--compression-threads" "$(comp 1 ./ps2_archive_cleanser.sh --comp)"
@@ -44,7 +46,7 @@ eq "  an empty word offers every flag" "$(cat "$WORK/flags/comp.txt")" "$(comp 1
 eq "  after other options: -y -t first --v" "--validate-only${nl}--version" "$(comp 4 ./ps2_archive_cleanser.sh -y -t first --v)"
 eq "  a word that is not an option: nothing" "" "$(comp 1 ./ps2_archive_cleanser.sh abc)"
 eq "-t completes 'first'" "first" "$(comp 2 ./ps2_archive_cleanser.sh -t f)"
-eq "--timestamp completes 'first'" "first" "$(comp 2 ./ps2_archive_cleanser.sh --timestamp fi)"
+eq "--timestamp completes 'first'" "first" "$(comp 2 ./ps2_archive_cleanser.sh --timestamp "fi")"
 eq "--display-hash S" "SHA-1${nl}SHA-512${nl}SHA3-512" "$(comp 2 ./ps2_archive_cleanser.sh --display-hash S)"
 eq "--display-hash with an empty word offers all six values" "1${nl}2${nl}3${nl}SHA-1${nl}SHA-512${nl}SHA3-512" "$(comp 2 ./ps2_archive_cleanser.sh --display-hash "")"
 eq "--compression-threads 1" "10${nl}12${nl}14${nl}16${nl}18" "$(comp 2 ./ps2_archive_cleanser.sh --compression-threads 1)"
@@ -62,6 +64,16 @@ eq "  not even for a value that starts with '-'" "" "$(comp 2 ./ps2_archive_clea
 eq "the command found through PATH (ps2_archive_cleanser.sh --val)" "--validate-only" "$(comp 1 ps2_archive_cleanser.sh --val)"
 eq "the command given with an absolute path" "--validate-only" "$(comp 1 "$CD/ps2_archive_cleanser.sh" --valid)"
 eq "a command that does not exist: nothing, and no error text" "" "$(comp 1 ./does_not_exist.sh --val)"
+echo "-- v2.7.0: '=' after an option that takes no value, and the command written as ~/..., quoted, or with escaped spaces"
+eq "--validate-only= : nothing is offered (it does not fall through to all flags)" "" "$(comp 1 ./ps2_archive_cleanser.sh --validate-only=)"
+eq "--validate-only = (split words): nothing is offered" "" "$(comp 3 ./ps2_archive_cleanser.sh --validate-only = "")"
+eq "-y= : nothing is offered" "" "$(comp 1 ./ps2_archive_cleanser.sh -y=)"
+eq "a value completion still works after the change (--compression-threads=3)" "--compression-threads=30${nl}--compression-threads=32" "$(comp 1 ./ps2_archive_cleanser.sh --compression-threads=3)"
+# shellcheck disable=SC2088  # the literal ~/ is the point: bash-completion passes it unexpanded
+eq "the command as ~/bin/ps2_archive_cleanser.sh (HOME is expanded)" "--validate-only" "$(comp 1 '~/bin/ps2_archive_cleanser.sh' --val)"
+eq "the command in double quotes, with a space in the path" "--validate-only" "$(comp 1 "\"$CD2/dir with space/ps2_archive_cleanser.sh\"" --val)"
+eq "the command in single quotes, with a space in the path" "--validate-only" "$(comp 1 "'$CD2/dir with space/ps2_archive_cleanser.sh'" --val)"
+eq "the command with escaped spaces (dir\\ with\\ space)" "--validate-only" "$(comp 1 "$CD2/dir\\ with\\ space/ps2_archive_cleanser.sh" --val)"
 reg=$("$BASH_BIN" -c 'source "$1"; complete -p ps2_archive_cleanser.sh ./ps2_archive_cleanser.sh' _ "$COMP" 2>&1)
 eq "registered for 'ps2_archive_cleanser.sh' and './ps2_archive_cleanser.sh'" "2" "$(printf '%s\n' "$reg" | grep -a -c -- '-F _ps2_archive_cleanser_completions')"
 eq "sourcing the file prints nothing" "" "$("$BASH_BIN" -c 'source "$1"' _ "$COMP" 2>&1)"

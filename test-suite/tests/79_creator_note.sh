@@ -3,7 +3,8 @@
 # v2.6.0: the optional Creator's Note. Command line (--creator-note, repeatable up to 15 times, and --creator-note-file),
 # an interactive prompt (up to 15 lines, DONE ends it), the Run Configuration Summary, and a fixed 100-column box in
 # Verification.txt ("Creator's Note: -" when there is no note). Printable ASCII only, at most 90 columns per line
-# (a tab counts as 4 spaces), at most 15 lines, blank lines at the start and the end are dropped.
+# (a tab counts as 4 spaces), at most 15 lines, blank lines at the start and the end are dropped. A note box ends with a blank
+# row before the bottom border (symmetric with the blank row after the heading); the default box has 3 lines.
 export PATH="$SHIMS/nproc-gnu:$PATH" TRUE_CPUS=8
 D="$ROOT/tools/pty_drive.py"
 VO=(-y -t first --force-with-risks --no-redump-verification --validate-only)
@@ -46,6 +47,12 @@ cn "${VO[@]}" --creator-note "$(printf '\t%.0s' $(seq 1 23))x";              eq 
 cn "${VO[@]}" --creator-note "caf$(printf '\xc3\xa9')";                      eq "non-ASCII text: exit 1" 1 "$RC"; out_has "  line 1 is named" "Invalid characters in '--creator-note' line 1\\. Only printable ASCII characters \\(0x20-0x7E\\) and tabs are allowed"
 cn "${VO[@]}" --creator-note ok --creator-note "a$(printf '\x7f')b";         eq "a DEL character on line 2: exit 1" 1 "$RC"; out_has "  line 2 is named" "Invalid characters in '--creator-note' line 2"
 cn "${VO[@]}" --creator-note "-x";                                           eq "a value that starts with '-': accepted as text" 0 "$RC"; out_has "  it is a note line" "Creator's note: +Custom \\(1 line\\)"
+cn "${VO[@]}" --creator-note --validate-only;                                 eq "--creator-note followed by a known option: exit 1 (the option is not swallowed as text)" 1 "$RC"; out_has "  the message names the option and the escape" "requires an argument \\(<TEXT>\\); got option '--validate-only'\\. Pass '--creator-note=--validate-only' if you literally want that text"
+cn "${VO[@]}" --creator-note -d;                                              eq "--creator-note -d (a known option): exit 1" 1 "$RC"; out_has "  reported" "got option '-d'"
+cn "${VO[@]}" --creator-note --creator-note;                                  eq "--creator-note --creator-note: exit 1" 1 "$RC"; out_has "  reported" "got option '--creator-note'"
+cn "${VO[@]}" --creator-note=--validate-only;                                 eq "--creator-note=--validate-only: accepted as text" 0 "$RC"; out_has "  one note line" "Creator's note: +Custom \\(1 line\\)"
+cn "${VO[@]}" --creator-note -x --creator-note "-- dashes";                   eq "values that only start with '-' but are not options: accepted" 0 "$RC"; out_has "  two note lines" "Creator's note: +Custom \\(2 lines\\)"
+cn --creator-note "caf$(printf '\xc3\xa9')";                                   eq "an invalid note without -y: the missing -y is reported first" 1 "$RC"; out_has "  not the invalid character" "requires non-interactive mode"; out_lacks "  and no character error" "Invalid characters"
 cn "${VO[@]}" --creator-note="hello world";                                  eq "--creator-note=TEXT form: accepted" 0 "$RC"; out_has "  one line" "Creator's note: +Custom \\(1 line\\)"
 cn "${VO[@]}" --creator-note "" --creator-note "  ";                         eq "only blank lines: accepted" 0 "$RC"; out_has "  they are dropped: no note" "Creator's Note: None \\(empty after trimming blank lines\\)"; out_has "  summary" "Creator's note: +None"
 cn "${VO[@]}";                                                               out_has "no option: the -y line says None" "Non-interactive mode \\(-y\\): Creator's Note: None"; out_has "  summary" "Creator's note: +None"; out_lacks "  no preview box" "Creator's Note Preview"
@@ -53,7 +60,8 @@ eq "none of these runs changed the target directory" "$b" "$(snapctime "$d")"
 
 echo "-- command line: --creator-note-file"
 printf 'one\r\ntwo\twith tab\r\n\r\nlast' > "$WORK/cn_crlf.txt"      # CRLF line ends, a tab, a blank line, no final newline
-printf 'a\0b\n' > "$WORK/cn_nul.txt"; seq 1 16 > "$WORK/cn_16.txt"; head -c 70000 /dev/zero | tr '\0' 'a' > "$WORK/cn_big.txt"
+printf 'a\0b\n' > "$WORK/cn_nul.txt"; seq 1 16 > "$WORK/cn_16.txt"; head -c 5000 /dev/zero | tr '\0' 'a' > "$WORK/cn_big.txt"
+{ printf 'x'; head -c 4094 /dev/zero | tr '\0' ' '; printf '\n'; } > "$WORK/cn_4096.txt"; { printf 'x'; head -c 4095 /dev/zero | tr '\0' ' '; printf '\n'; } > "$WORK/cn_4097.txt"
 : > "$WORK/cn_empty.txt"; printf 'caf\xc3\xa9\n' > "$WORK/cn_utf8.txt"; printf '%s\n' "$(printf 'a%.0s' $(seq 1 91))" > "$WORK/cn_wide.txt"
 cp "$WORK/cn_crlf.txt" "$WORK/cn file with spaces.txt"
 cn "${VO[@]}" --creator-note-file "$WORK/cn_crlf.txt";               eq "CRLF + tab + no final newline: accepted" 0 "$RC"; out_has "  4 lines" "Creator's note: +Custom \\(4 lines\\)"
@@ -62,7 +70,9 @@ cn "${VO[@]}" --creator-note-file "$WORK/cn file with spaces.txt";   eq "a file 
 cn "${VO[@]}" --creator-note-file "$WORK/cn_empty.txt";              eq "an empty file: accepted, no note" 0 "$RC"; out_has "  summary" "Creator's note: +None"
 cn "${VO[@]}" --creator-note-file "$WORK/nonexistent.txt";           eq "a missing file: exit 1" 1 "$RC"; out_has "  reported" "Creator's Note file \".*nonexistent\\.txt\" does not exist"
 cn "${VO[@]}" --creator-note-file "$WORK";                           eq "a directory: exit 1" 1 "$RC"; out_has "  reported" "is not a regular file"
-cn "${VO[@]}" --creator-note-file "$WORK/cn_big.txt";                eq "a file over 64 KiB: exit 1" 1 "$RC"; out_has "  reported" "exceeds the 64 KiB \\(65,536 bytes\\) size limit"
+cn "${VO[@]}" --creator-note-file "$WORK/cn_big.txt";                eq "a file over 4 KiB: exit 1" 1 "$RC"; out_has "  reported" "exceeds the 4 KiB \\(4,096 bytes\\) size limit"
+cn "${VO[@]}" --creator-note-file "$WORK/cn_4096.txt";               eq "a file of exactly 4,096 bytes (one character, then spaces): accepted, the spaces are trimmed" 0 "$RC"; out_has "  one line" "Creator's note: +Custom \\(1 line\\)"
+cn "${VO[@]}" --creator-note-file "$WORK/cn_4097.txt";               eq "a file of 4,097 bytes: exit 1" 1 "$RC"; out_has "  reported" "exceeds the 4 KiB"
 cn "${VO[@]}" --creator-note-file "$WORK/cn_16.txt";                 eq "a file with 16 lines: exit 1" 1 "$RC"; out_has "  reported" "has more than 15 lines \\(maximum allowed is 15 lines\\)"
 cn "${VO[@]}" --creator-note-file "$WORK/cn_nul.txt";                eq "a file with a NUL byte: exit 1" 1 "$RC"; out_has "  reported" "Invalid characters in Creator's Note file \".*cn_nul\\.txt\" on line 1"
 cn "${VO[@]}" --creator-note-file "$WORK/cn_utf8.txt";               eq "a UTF-8 file: exit 1" 1 "$RC"; out_has "  reported" "Invalid characters in Creator's Note file \".*cn_utf8\\.txt\" on line 1"
@@ -90,13 +100,13 @@ v=$(verif "$d"); box_is "no note: a 3-line box 'Creator's Note: -' between the h
 widths_are_100 "  every line of the box is 100 columns wide" "$v"
 d=$(newdir cn_v2 "$FIX"/iso/*.7z "$FIX"/iso2/*.7z)
 run_cleanser "${RUN[@]}" --creator-note "" --creator-note "Dumped by me" --creator-note "" --creator-note $'Tab\there' --creator-note "- starts with a dash" --creator-note "" -d "$d"; eq "run with a note: exit 0" 0 "$RC"
-v=$(verif "$d"); box_is "custom note: blank lines at both ends dropped, inner blank kept, a tab is 4 spaces, a leading '-' kept" "$v" "$border" "$(row "Creator's Note:")" "$(row "")" "$(nrow "Dumped by me")" "$(nrow "")" "$(nrow "Tab    here")" "$(nrow "- starts with a dash")" "$border"
+v=$(verif "$d"); box_is "custom note: blank lines at both ends dropped, inner blank kept, a tab is 4 spaces, a leading '-' kept" "$v" "$border" "$(row "Creator's Note:")" "$(row "")" "$(nrow "Dumped by me")" "$(nrow "")" "$(nrow "Tab    here")" "$(nrow "- starts with a dash")" "$(row "")" "$border"
 widths_are_100 "  every line of the box is 100 columns wide" "$v"
 v2=$(verif "$d" "Second Game (USA)"); eq "  the second game of the run carries the same note" "$(printf '%s\n' "$v" | awk '/^\*+$/{f=1} f{print} /^\*+$/{c++; if (c==2) exit}')" "$(printf '%s\n' "$v2" | awk '/^\*+$/{f=1} f{print} /^\*+$/{c++; if (c==2) exit}')"
 d=$(newdir cn_v3 "$FIX"/iso/*.7z); run_cleanser "${RUN[@]}" --creator-note-file "$WORK/cn_crlf.txt" -d "$d"; eq "run with a note file: exit 0" 0 "$RC"
-v=$(verif "$d"); box_is "note from a CRLF file" "$v" "$border" "$(row "Creator's Note:")" "$(row "")" "$(nrow "one")" "$(nrow "two    with tab")" "$(nrow "")" "$(nrow "last")" "$border"
+v=$(verif "$d"); box_is "note from a CRLF file" "$v" "$border" "$(row "Creator's Note:")" "$(row "")" "$(nrow "one")" "$(nrow "two    with tab")" "$(nrow "")" "$(nrow "last")" "$(row "")" "$border"
 d=$(newdir cn_v4 "$FIX"/iso/*.7z); run_cleanser "${RUN[@]}" --creator-note "$(printf 'W%.0s' $(seq 1 90))" -d "$d"; v=$(verif "$d")
-box_is "a 90-column line fills the box exactly" "$v" "$border" "$(row "Creator's Note:")" "$(row "")" "$(nrow "$(printf 'W%.0s' $(seq 1 90))")" "$border"
+box_is "a 90-column line fills the box exactly" "$v" "$border" "$(row "Creator's Note:")" "$(row "")" "$(nrow "$(printf 'W%.0s' $(seq 1 90))")" "$(row "")" "$border"
 widths_are_100 "  every line of the box is 100 columns wide" "$v"
 
 echo "-- interactive: the Creator's Note prompt"
@@ -115,7 +125,7 @@ out_has "  the non-ASCII line is rejected" "Invalid line: only printable ASCII c
 out_has "  the 95-column line is rejected" "Invalid line: 95 columns exceeds the 90-column limit \\(after tab expansion\\)\\. Please re-enter line 2\\."
 eq "  line 1 was asked twice, line 2 twice, line 3 and 4 once" "2 2 1 1" "$(for n in 1 2 3 4; do printf '%s ' "$(grep -a -c "Line $n/15 (or DONE)" "$WORK/cn_i1.out.prompts")"; done | sed 's/ $//')"
 out_has "  summary: 3 lines (First line, blank, Third line)" "Creator's note: +Custom \\(3 lines\\)"
-v=$(verif "$d"); box_is "  Verification.txt carries the note" "$v" "$border" "$(row "Creator's Note:")" "$(row "")" "$(nrow "First line")" "$(nrow "")" "$(nrow "Third line")" "$border"
+v=$(verif "$d"); box_is "  Verification.txt carries the note" "$v" "$border" "$(row "Creator's Note:")" "$(row "")" "$(nrow "First line")" "$(nrow "")" "$(nrow "Third line")" "$(row "")" "$border"
 
 d=$(newdir cn_i2 "$FIX"/iso/*.7z); a=(--answer "Creator's Note to=y"); for i in $(seq 1 15); do a+=(--answer "Line $i/15=Row $i"); done
 pty "$d" "$WORK/cn_i2.out" "${a[@]}" --

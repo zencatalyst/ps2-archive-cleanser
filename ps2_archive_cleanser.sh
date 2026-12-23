@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-# ps2_archive_cleanser.sh (v2.6.1-2026-12-17 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment.
+# ps2_archive_cleanser.sh (v2.7.1-2026-12-23 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment.
 
 set -euo pipefail
 avail_locales=$(locale -a 2>/dev/null || true)
@@ -53,6 +53,7 @@ ensure_log_tmp_dir() {
             LOG_TMP_DIR=""
             fail_game "Error: Failed to create temporary log directory in \"$tmp_base\" (check permissions and available space)."
         fi
+        LOG_TMP_DIR=$(cd -P -- "$LOG_TMP_DIR" >/dev/null && pwd)
     fi
 }
 
@@ -192,30 +193,39 @@ MIN_BASE_EPOCH=1388534400
 VALIDATED_EPOCH=0
 VALIDATED_TZ=""
 
-# Helper function to validate an ISO 8601 timestamp string (YYYY-MM-DDTHH:mm:ss±hh:mm)
+# Helper function to validate an ISO 8601 timestamp string (YYYY-MM-DDTHH:mm:ssZ or ±hh:mm)
 # Returns: 0 = valid, 1 = invalid syntax/calendar date, 2 = older than 2014-01-01T00:00:00Z
 validate_iso_timestamp() {
     local input_ts="$1"
-    local iso_regex='^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})([+-])([0-9]{2}:[0-9]{2})$'
-    local iso_sign iso_offset posix_sign candidate_tz parsed_epoch roundtrip_iso
+    local iso_regex='^([0-9]{4}-[0-9]{2}-[0-9]{2})T([0-9]{2}:[0-9]{2}:[0-9]{2})(Z|([+-])([0-9]{2}:[0-9]{2}))$'
+    local tz_token iso_sign iso_offset posix_sign candidate_tz parsed_epoch roundtrip_iso
 
     if [[ ! "$input_ts" =~ $iso_regex ]]; then
         return 1
     fi
 
-    iso_sign="${BASH_REMATCH[3]}"
-    iso_offset="${BASH_REMATCH[4]}"
-    posix_sign="+"
-    if [[ "$iso_sign" == "+" ]]; then
-        posix_sign="-"
+    tz_token="${BASH_REMATCH[3]}"
+    if [[ "$tz_token" == "Z" ]]; then
+        candidate_tz="UTC+00:00"
+    else
+        iso_sign="${BASH_REMATCH[4]}"
+        iso_offset="${BASH_REMATCH[5]}"
+        posix_sign="+"
+        if [[ "$iso_sign" == "+" ]]; then
+            posix_sign="-"
+        fi
+        candidate_tz="UTC${posix_sign}${iso_offset}"
     fi
-    candidate_tz="UTC${posix_sign}${iso_offset}"
 
     if ! parsed_epoch=$(date -d "$input_ts" +%s 2>/dev/null); then
         return 1
     fi
 
-    roundtrip_iso=$(TZ="$candidate_tz" date -d "@$parsed_epoch" +'%Y-%m-%dT%H:%M:%S%:z')
+    if [[ "$tz_token" == "Z" ]]; then
+        roundtrip_iso=$(TZ="$candidate_tz" date -d "@$parsed_epoch" +'%Y-%m-%dT%H:%M:%SZ')
+    else
+        roundtrip_iso=$(TZ="$candidate_tz" date -d "@$parsed_epoch" +'%Y-%m-%dT%H:%M:%S%:z')
+    fi
     if [[ "$roundtrip_iso" != "$input_ts" ]]; then
         return 1
     fi
@@ -254,12 +264,13 @@ print_help() {
     echo "  README.md). Every input archive is validated to ensure a flat root directory"
     echo "  structure, matching base filenames (including multi-track \"Name (Track n).bin\""
     echo "  layouts), valid CUE sheet FILE references, exact sector alignment (2048-byte"
-    echo "  ISO or 2352-byte raw BIN sectors), and PS2 limits (max 100 input files with at"
-    echo "  most 99 non-.txt files, 8,152 MiB ISO, 808 MiB combined BIN tracks, 39.875 MiB"
-    echo "  combined JXL/PDF extras, and 8,192 MiB total uncompressed size; generated"
-    echo "  Verification.txt is capped at 128 KiB). The script also inspects the disc"
-    echo "  filesystem to verify a valid root SYSTEM.CNF, a \"BOOT2 = cdrom0:\" entry, and"
-    echo "  the existence of the target boot executable inside the disc image."
+    echo "  ISO or 2352-byte raw BIN sectors), and PS2 limits (max 200 input files with at"
+    echo "  most 199 non-.txt files, max 99 BIN tracks, max 99 combined JXL/PDF extras,"
+    echo "  8,152 MiB ISO, 808 MiB combined BIN tracks, 39.50 MiB combined JXL/PDF extras,"
+    echo "  and 8,192 MiB total uncompressed size; generated Verification.txt is capped at"
+    echo "  512 KiB). The script also inspects the disc filesystem to verify a valid root"
+    echo "  SYSTEM.CNF, a \"BOOT2 = cdrom0:\" entry, and the existence of the target boot"
+    echo "  executable inside the disc image."
     echo ""
     echo "- If a Redump PlayStation 2 \".dat\" XML file is present in the target"
     echo "  directory, the script automatically detects it and offers two-stage"
@@ -273,9 +284,10 @@ print_help() {
     echo "- Internal disc files (.iso, .bin) are stamped in UTC to their original"
     echo "  ISO-9660 mastering timestamp (with .cue sheets staggered +1 second later)."
     echo "  Outer archives and internal auxiliary files (Verification.txt, .jxl, .pdf)"
-    echo "  are regularized sequentially (+1 minute per archive, +1 second per file)"
-    echo "  using either the first archive's timestamp or a user-specified ISO 8601"
-    echo "  timestamp (YYYY-MM-DDTHH:mm:ss±hh:mm, minimum 2014-01-01T00:00:00Z), while"
+    echo "  are regularized sequentially (+1 minute per archive; +1 second per category:"
+    echo "  Verification.txt, .jxl, .pdf, then outer archive) using either the first"
+    echo "  archive's timestamp or a user-specified ISO 8601 timestamp"
+    echo "  (YYYY-MM-DDTHH:mm:ssZ or ±hh:mm, minimum 2014-01-01T00:00:00Z), while"
     echo "  preserving the chosen timezone offset in Verification.txt."
     echo ""
     echo "Options:"
@@ -296,7 +308,7 @@ print_help() {
     echo "      '--env-ram-usage') require '-y'."
     echo "  -t, --timestamp <ISO8601|first>"
     echo "      Required with '-y'. Set the base archive timestamp to a custom ISO 8601"
-    echo "      date/time (YYYY-MM-DDTHH:mm:ss±hh:mm, minimum 2014-01-01T00:00:00Z) or"
+    echo "      date/time (YYYY-MM-DDTHH:mm:ssZ or ±hh:mm, min 2014-01-01T00:00:00Z) or"
     echo "      'first' to keep the first archive's modification timestamp."
     echo "  --redump-verification, --no-redump-verification"
     echo "      Enable or disable Redump .dat verification in non-interactive mode"
@@ -331,7 +343,7 @@ print_help() {
     echo "  --creator-note-file <FILE>"
     echo "      Read the Creator's Note for Verification.txt from a plain-text file"
     echo "      (max 15 lines, max 90 printable ASCII characters per line after tab"
-    echo "      expansion, max 64 KiB). Mutually exclusive with '--creator-note'."
+    echo "      expansion, max 4 KiB). Mutually exclusive with '--creator-note'."
     echo "  -d, --target-dir <DIR>"
     echo "      Specify the directory containing your .7z game archives (defaults to the"
     echo "      current working directory). Can be used in both interactive and"
@@ -411,7 +423,7 @@ print_help() {
 
 print_version() {
     echo ""
-    echo "ps2_archive_cleanser.sh v2.6.1-2026-12-17"
+    echo "ps2_archive_cleanser.sh v2.7.1-2026-12-23"
     echo "Copyright (c) 2026, zencatalyst."
     echo "Repository: https://github.com/zencatalyst/ps2-archive-cleanser"
     echo ""
@@ -628,6 +640,7 @@ VALIDATE_ONLY=0
 CLI_DISPLAY_HASH="SHA-1"
 CLI_DISPLAY_HASH_SET=0
 CLI_CREATOR_NOTE_SET=0
+CLI_CREATOR_NOTE_RAW=()
 CLI_CREATOR_NOTE_FILE=""
 CLI_CREATOR_NOTE_FILE_SET=0
 CREATOR_NOTE_LINES=()
@@ -638,9 +651,11 @@ CLI_TARGET_DIR=""
 TARGET_DIR=""
 target_dev_id=""
 TARGET_ON_RAMDISK=0
+TARGET_IS_RAMFS=0
 USE_RAMDISK=0
 RAMDISK_DIR=""
 ramdisk_dev_id=""
+RAMDISK_IS_RAMFS=0
 SAME_RAMDISK_MOUNT=0
 USE_COMPRESSION_THREADS=0
 COMPRESSION_THREADS=4
@@ -677,20 +692,23 @@ parse_compression_threads_arg() {
 }
 
 # Validate and normalize a single Creator's Note line:
-#   - strips a single trailing CR, expands tabs to 4 spaces, strips trailing spaces
+#   - strips a single trailing CR, trims trailing spaces/tabs under C locale, expands remaining tabs to 4 spaces
 #   - enforces printable ASCII (0x20-0x7E) strictly under C locale
 #   - enforces max 90 columns after tab expansion
 # Returns: 0 = valid (sets VALIDATED_NOTE_LINE & VALIDATED_NOTE_LEN), 1 = invalid chars, 2 = > 90 columns
 validate_creator_note_line() {
     local line="${1%$'\r'}"
     local old_lc="${LC_ALL:-}"
-
-    line="${line//$'\t'/    }"
-    while [[ "$line" == *" " ]]; do
-        line="${line% }"
-    done
+    local trim_regex=$'^(.*[^ \t])'
 
     LC_ALL=C
+    if [[ "$line" =~ $trim_regex ]]; then
+        line="${BASH_REMATCH[1]}"
+    else
+        line=""
+    fi
+    line="${line//$'\t'/    }"
+
     if [[ ! "$line" =~ ^[[:print:]]*$ ]]; then
         LC_ALL="$old_lc"
         return 1
@@ -734,7 +752,7 @@ finalize_creator_note_lines() {
     CREATOR_NOTE_LINES=("${trimmed[@]}")
 }
 
-# Print the 100-column Creator's Note ASCII box (always 3 lines with '-' when empty)
+# Print the 100-column Creator's Note ASCII box (3 lines with '-' when empty; max 20 lines with bottom blank line)
 print_creator_note_box() {
     local border note_line
     border=$(printf '%.0s*' {1..100})
@@ -747,8 +765,34 @@ print_creator_note_box() {
         for note_line in "${CREATOR_NOTE_LINES[@]}"; do
             printf "|    %-90s    |\n" "$note_line"
         done
+        printf "| %-96s |\n" ""
     fi
     echo "$border"
+}
+
+is_known_cli_flag() {
+    case "$1" in
+        -h|--help|-v|--version|--ram-usage-guide|--_complete-flags|\
+        -y|--yes|-t|--timestamp|--timestamp=*|\
+        --redump-verification|--no-redump-verification|\
+        --skip-existing|--overwrite-existing|\
+        --output-archives-test|--no-output-archives-test|\
+        --input-archives-test|--no-input-archives-test|\
+        --validate-only|\
+        --display-hash|--display-hash=*|\
+        --creator-note|--creator-note=*|\
+        --creator-note-file|--creator-note-file=*|\
+        -d|--target-dir|--target-dir=*|\
+        --ramdisk-dir|--ramdisk-dir=*|\
+        --compression-threads|--compression-threads=*|\
+        --env-ram-usage|--env-ram-usage=*|\
+        --force-with-risks)
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
 }
 
 add_cli_creator_note_line() {
@@ -916,9 +960,14 @@ while [[ $# -gt 0 ]]; do
                 echo "Use --help for usage information."
                 exit 1
             fi
+            if is_known_cli_flag "$2"; then
+                echo "Error: Option '--creator-note' requires an argument (<TEXT>); got option '$2'. Pass '--creator-note=$2' if you literally want that text."
+                echo "Use --help for usage information."
+                exit 1
+            fi
             used_option_flags+=("--creator-note")
             CLI_CREATOR_NOTE_SET=1
-            add_cli_creator_note_line "$2"
+            CLI_CREATOR_NOTE_RAW+=("$2")
             shift 2
             ;;
         --creator-note=*)
@@ -928,7 +977,7 @@ while [[ $# -gt 0 ]]; do
             fi
             used_option_flags+=("--creator-note")
             CLI_CREATOR_NOTE_SET=1
-            add_cli_creator_note_line "${1#*=}"
+            CLI_CREATOR_NOTE_RAW+=("${1#*=}")
             shift
             ;;
         --creator-note-file)
@@ -982,7 +1031,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --ramdisk-dir)
-            if [[ $# -lt 2 || "$2" == -* ]]; then
+            if [[ $# -lt 2 || -z "$2" || "$2" == -* ]]; then
                 echo "Error: Option '--ramdisk-dir' requires an argument (<DIR>)."
                 echo "Use --help for usage information."
                 exit 1
@@ -1106,6 +1155,9 @@ fi
 
 # Validate Creator's Note CLI input up front before touching the target directory
 if [[ "$CLI_CREATOR_NOTE_SET" -eq 1 ]]; then
+    for raw_note_arg in "${CLI_CREATOR_NOTE_RAW[@]}"; do
+        add_cli_creator_note_line "$raw_note_arg"
+    done
     finalize_creator_note_lines
 elif [[ "$CLI_CREATOR_NOTE_FILE_SET" -eq 1 ]]; then
     if [[ ! -e "$CLI_CREATOR_NOTE_FILE" ]]; then
@@ -1121,8 +1173,8 @@ elif [[ "$CLI_CREATOR_NOTE_FILE_SET" -eq 1 ]]; then
         exit 1
     fi
     note_file_bytes=$(stat -L -c %s -- "$CLI_CREATOR_NOTE_FILE" 2>/dev/null || echo -1)
-    if [[ ! "$note_file_bytes" =~ ^[0-9]+$ || "$note_file_bytes" -gt 65536 ]]; then
-        echo "Error: Creator's Note file \"$CLI_CREATOR_NOTE_FILE\" exceeds the 64 KiB (65,536 bytes) size limit."
+    if [[ ! "$note_file_bytes" =~ ^[0-9]+$ || "$note_file_bytes" -gt 4096 ]]; then
+        echo "Error: Creator's Note file \"$CLI_CREATOR_NOTE_FILE\" exceeds the 4 KiB (4,096 bytes) size limit."
         exit 1
     fi
     note_file_line_num=0
@@ -1154,7 +1206,7 @@ if [[ "$CLI_TIMESTAMP_MODE" == "custom" ]]; then
         echo "Error: Base timestamp cannot be older than 2014-01-01T00:00:00Z (2014-01-01 00:00:00 UTC)."
         exit 1
     elif [[ "$ts_rc" -ne 0 ]]; then
-        echo "Error: Invalid ISO 8601 date/time or calendar value '$CLI_TIMESTAMP_RAW'. Please follow YYYY-MM-DDTHH:mm:ss±hh:mm (e.g. 2020-03-04T00:00:00+09:00) or 'first'."
+        echo "Error: Invalid ISO 8601 date/time or calendar value '$CLI_TIMESTAMP_RAW'. Please follow YYYY-MM-DDTHH:mm:ssZ or YYYY-MM-DDTHH:mm:ss±hh:mm (e.g. 2020-03-04T00:00:00Z or 2020-03-04T00:00:00+09:00) or 'first'."
         exit 1
     fi
     CLI_PARSED_EPOCH="$VALIDATED_EPOCH"
@@ -1192,6 +1244,9 @@ fi
 
 target_fstype=$(stat -f -c %T "$TARGET_DIR" 2>/dev/null || true)
 target_df_type=$({ df -P -T "$TARGET_DIR" | awk 'NR==2 {print $2}'; } 2>/dev/null || true)
+if [[ "${target_fstype,,}" == "ramfs" || "${target_df_type,,}" == "ramfs" ]]; then
+    TARGET_IS_RAMFS=1
+fi
 if [[ "${target_fstype,,}" == "tmpfs" || "${target_fstype,,}" == "ramfs" || \
       "${target_df_type,,}" == "tmpfs" || "${target_df_type,,}" == "ramfs" ]]; then
     TARGET_ON_RAMDISK=1
@@ -1214,6 +1269,9 @@ if [[ "$USE_RAMDISK" -eq 1 ]]; then
     fi
     ramdisk_fstype=$(stat -f -c %T "$RAMDISK_DIR" 2>/dev/null || true)
     ramdisk_df_type=$({ df -P -T "$RAMDISK_DIR" | awk 'NR==2 {print $2}'; } 2>/dev/null || true)
+    if [[ "${ramdisk_fstype,,}" == "ramfs" || "${ramdisk_df_type,,}" == "ramfs" ]]; then
+        RAMDISK_IS_RAMFS=1
+    fi
     if [[ "${ramdisk_fstype,,}" != "tmpfs" && "${ramdisk_fstype,,}" != "ramfs" && \
           "${ramdisk_df_type,,}" != "tmpfs" && "${ramdisk_df_type,,}" != "ramfs" ]]; then
         echo "Error: Directory \"$RAMDISK_DIR\" is not backed by a ramdisk (tmpfs or ramfs) filesystem (detected: ${ramdisk_fstype:-unknown})."
@@ -1231,7 +1289,7 @@ if [[ "$USE_RAMDISK" -eq 1 ]]; then
 fi
 
 echo ""
-echo "ps2_archive_cleanser.sh (v2.6.1-2026-12-17 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment."
+echo "ps2_archive_cleanser.sh (v2.7.1-2026-12-23 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment."
 echo ""
 
 # ==============================================================================
@@ -1431,7 +1489,12 @@ fi
 
 # Ensure at least 24 GiB (25,165,824 KiB) of free space in TARGET_DIR
 THRESHOLD_24GIB_KB=25165824
-disk_avail_kb=$(df -P -k "$TARGET_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)
+disk_total_kb=""
+disk_avail_kb=""
+read -r disk_total_kb disk_avail_kb < <(df -P -k "$TARGET_DIR" 2>/dev/null | awk 'NR==2 {print $2, $4}' || true) || true
+if [[ "$TARGET_IS_RAMFS" -eq 1 && "$disk_total_kb" == "0" && "$disk_avail_kb" == "0" && "$mem_avail_kb" -gt 0 ]]; then
+    disk_avail_kb="$mem_avail_kb"
+fi
 
 if [[ "$disk_avail_kb" =~ ^[0-9]+$ && "$disk_avail_kb" -lt "$THRESHOLD_24GIB_KB" ]]; then
     disk_gib_int=$(( disk_avail_kb / 1048576 ))
@@ -1468,7 +1531,12 @@ fi
 # When --ramdisk-dir is active on a separate mount, ensure at least 8.50 GiB (8,912,896 KiB) of free space in RAMDISK_DIR
 THRESHOLD_8_5GIB_KB=8912896
 if [[ "$USE_RAMDISK" -eq 1 && "$SAME_RAMDISK_MOUNT" -eq 0 ]]; then
-    ramdisk_avail_kb=$(df -P -k "$RAMDISK_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)
+    ramdisk_total_kb=""
+    ramdisk_avail_kb=""
+    read -r ramdisk_total_kb ramdisk_avail_kb < <(df -P -k "$RAMDISK_DIR" 2>/dev/null | awk 'NR==2 {print $2, $4}' || true) || true
+    if [[ "$RAMDISK_IS_RAMFS" -eq 1 && "$ramdisk_total_kb" == "0" && "$ramdisk_avail_kb" == "0" && "$mem_avail_kb" -gt 0 ]]; then
+        ramdisk_avail_kb="$mem_avail_kb"
+    fi
     if [[ "$ramdisk_avail_kb" =~ ^[0-9]+$ && "$ramdisk_avail_kb" -lt "$THRESHOLD_8_5GIB_KB" ]]; then
         ramdisk_gib_int=$(( ramdisk_avail_kb / 1048576 ))
         ramdisk_gib_dec=$(( (ramdisk_avail_kb % 1048576) * 100 / 1048576 ))
@@ -1770,7 +1838,7 @@ verify_ps2_iso() {
     local iso_path="$1"
     local iso_slt sys_cnf_path boot2_info boot2_raw boot2_norm matched_exec
 
-    iso_slt=$(7z l -slt -sccUTF-8 -- "$iso_path" 2>/dev/null || true)
+    iso_slt=$(7z l -slt -spd -sccUTF-8 -- "$iso_path" 2>/dev/null || true)
     if [[ -z "$iso_slt" ]]; then
         return 1
     fi
@@ -1794,7 +1862,7 @@ verify_ps2_iso() {
         return 1
     fi
 
-    boot2_info=$( (7z e -so -r- -- "$iso_path" "$sys_cnf_path" 2>/dev/null || true) | awk '
+    boot2_info=$( (7z e -so -r- -spd -- "$iso_path" "$sys_cnf_path" 2>/dev/null || true) | awk '
         {
             sub(/\r$/, "");
             if (match(tolower($0), /^[[:space:]]*boot2[[:space:]]*=[[:space:]]*cdrom0:/)) {
@@ -1888,7 +1956,7 @@ verify_ps2_iso() {
 # Helper function to extract CRCs of non-txt files inside the archive, sorted by type priority (.iso/.bin, .cue, .jxl, .pdf) and natural track order
 get_game_crcs() {
     local archive="$1"
-    7z l -t7z -slt -p -sccUTF-8 -- "$archive" | awk '
+    7z l -t7z -slt -p -spd -sccUTF-8 -- "$archive" | awk '
         BEGIN { header_done = 0; path = ""; }
         { sub(/\r$/, ""); }
         /^----------/ { header_done = 1; next; }
@@ -2125,9 +2193,15 @@ run_compress_pass() {
 
     if ! wait "$compress_pid" 2>/dev/null; then
         active_pid=""
+        local compress_err
+        compress_err=$(extract_7z_error "$compress_log")
         rm -f "$compress_log"
         printf "\r\033[K"
-        fail_game "$err_msg"
+        if [[ -n "$compress_err" ]]; then
+            fail_game "${err_msg%.} ($compress_err)."
+        else
+            fail_game "$err_msg"
+        fi
     fi
     active_pid=""
 
@@ -2204,7 +2278,7 @@ run_7z_test() {
     : > "$test_log"
 
     test_start=$(date +%s)
-    7z t -t7z -p -bsp1 -sccUTF-8 -mmemuse="${SEVENZ_MEMUSE_MIB}m" -- "$archive_path" > "$test_log" 2>&1 &
+    7z t -t7z -p -spd -bsp1 -sccUTF-8 -mmemuse="${SEVENZ_MEMUSE_MIB}m" -- "$archive_path" > "$test_log" 2>&1 &
     test_pid=$!
     active_pid="$test_pid"
 
@@ -2320,9 +2394,11 @@ valid_dat_count=0
 while IFS= read -r -d '' candidate_dat; do
     candidate_ver=$(get_redump_dat_version "$candidate_dat")
     if [[ -n "$candidate_ver" ]]; then
-        REDUMP_DAT_FILE="$candidate_dat"
-        REDUMP_DAT_VERSION="$candidate_ver"
         valid_dat_count=$((valid_dat_count + 1))
+        if [[ -z "$REDUMP_DAT_VERSION" || "$candidate_ver" > "$REDUMP_DAT_VERSION" || "$candidate_ver" == "$REDUMP_DAT_VERSION" ]]; then
+            REDUMP_DAT_FILE="$candidate_dat"
+            REDUMP_DAT_VERSION="$candidate_ver"
+        fi
     fi
 done < <(find -H "$TARGET_DIR" -maxdepth 1 -type f -iname "*.dat" -print0 | sort -z -V)
 
@@ -2354,7 +2430,7 @@ if [[ -n "$REDUMP_DAT_FILE" ]]; then
     fi
 else
     echo "⚠️  WARNING: No Redump \".dat\" file found in \"$TARGET_DIR\"."
-    echo "Verifying game files against Redump.org database will not be possible."
+    echo "Verifying game files against Redump.info database will not be possible."
     if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
         if [[ "$CLI_REDUMP_MODE" == "disable" ]]; then
             USE_REDUMP_DAT=0
@@ -2406,13 +2482,27 @@ if [[ "$staging_collision" -eq 1 ]]; then
     exit 1
 fi
 
+# Reject input archives whose names differ only in .7z/.7Z extension case
+declare -A seen_input_bases=()
+for f in "${archive_files[@]}"; do
+    fname=$(basename "$f")
+    expected_base="${fname%.[7][zZ]}"
+    if [[ -v seen_input_bases["$expected_base"] ]]; then
+        echo "Found duplicate archive names differing only in extension case (\"${seen_input_bases["$expected_base"]}\" and \"$fname\")."
+        echo "Please remove or rename one of the duplicate archives before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    fi
+    seen_input_bases["$expected_base"]="$fname"
+done
+
 # Validate each archive to ensure a flat root structure, valid game dump files,
 # matching base filenames, and optional Redump pre-check
 for f in "${archive_files[@]}"; do
     fname=$(basename "$f")
     expected_base="${fname%.[7][zZ]}"
 
-    if ! archive_slt=$(7z l -t7z -slt -p -sccUTF-8 -- "$f" 2>/dev/null); then
+    if ! archive_slt=$(7z l -t7z -slt -p -spd -sccUTF-8 -- "$f" 2>/dev/null); then
         echo "Found an archive named \"$fname\" that could not be read (corrupt, encrypted, or invalid .7z archive). Fix or remove the non-compliant archive before relaunching this script."
         echo "Aborting the process"
         exit 1
@@ -2420,11 +2510,13 @@ for f in "${archive_files[@]}"; do
     archive_status=$(EXPECTED_BASE="$expected_base" awk '
         BEGIN {
             expected_base = ENVIRON["EXPECTED_BASE"];
-            MAX_ARCHIVE_FILES = 100;          # Hard cap of 100 files in an input archive
-            MAX_NON_TXT_FILES = 99;           # Max 99 surviving non-.txt files (leaves >= 1 slot for Verification.txt)
+            MAX_ARCHIVE_FILES = 200;          # Hard cap of 200 files in an input archive
+            MAX_NON_TXT_FILES = 199;          # Max 199 surviving non-.txt files (leaves >= 1 slot for Verification.txt)
+            MAX_BIN_FILES = 99;               # Max 99 BIN tracks (Red Book CD-ROM ceiling)
+            MAX_AUX_FILES = 99;               # Max 99 combined JXL/PDF extra files
             MAX_ISO_BYTES = 8547991552;       # 8,152 MiB (DVD-9 ceiling)
             MAX_BIN_BYTES = 847249408;        # 808 MiB (80-min raw 2352-byte CD-ROM ceiling)
-            MAX_AUX_BYTES = 41811968;         # 39.875 MiB (40,832 KiB combined JXL/PDF cap)
+            MAX_AUX_BYTES = 41418752;         # 39.50 MiB (40,448 KiB combined JXL/PDF cap)
             MAX_ARCHIVE_BYTES = 8589934592;   # 8,192 MiB (8.00 GiB total uncompressed cap)
 
             header_done = 0;
@@ -2433,9 +2525,11 @@ for f in "${archive_files[@]}"; do
             iso_count = 0;
             bin_count = 0;
             cue_count = 0;
+            aux_count = 0;
             invalid_ext = 0;
             has_subdir = 0;
             has_encrypted = 0;
+            has_symlink = 0;
             name_mismatch = 0;
             invalid_size = 0;
             iso_bytes = 0;
@@ -2486,6 +2580,22 @@ for f in "${archive_files[@]}"; do
             }
         }
 
+        header_done && /^Symbolic Link = / {
+            val = $0;
+            sub(/^Symbolic Link = /, "", val);
+            if (val != "") {
+                has_symlink++;
+            }
+        }
+
+        header_done && /^Attributes = / {
+            val = $0;
+            sub(/^Attributes = /, "", val);
+            if (val ~ /(^|[[:space:]])l[-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST][-rwxstST]([[:space:]]|$)/) {
+                has_symlink++;
+            }
+        }
+
         END {
             if (curr_path != "") {
                 process_item(curr_path, curr_folder, curr_size);
@@ -2493,6 +2603,11 @@ for f in "${archive_files[@]}"; do
 
             if (has_encrypted > 0) {
                 print "ENCRYPTED";
+                exit;
+            }
+
+            if (has_symlink > 0) {
+                print "HAS_SYMLINK";
                 exit;
             }
 
@@ -2513,6 +2628,21 @@ for f in "${archive_files[@]}"; do
 
             if (!((iso_count == 1 && bin_count == 0 && cue_count == 0) || (iso_count == 0 && bin_count >= 1 && cue_count == 1))) {
                 print "INVALID_DUMP";
+                exit;
+            }
+
+            if (file_count > MAX_ARCHIVE_FILES) {
+                print "TOO_MANY_FILES";
+                exit;
+            }
+
+            if (bin_count > MAX_BIN_FILES) {
+                print "TOO_MANY_BIN_FILES";
+                exit;
+            }
+
+            if (aux_count > MAX_AUX_FILES) {
+                print "TOO_MANY_AUX_FILES";
                 exit;
             }
 
@@ -2553,11 +2683,6 @@ for f in "${archive_files[@]}"; do
 
             if (name_mismatch > 0) {
                 print "NAME_MISMATCH";
-                exit;
-            }
-
-            if (file_count > MAX_ARCHIVE_FILES) {
-                print "TOO_MANY_FILES";
                 exit;
             }
 
@@ -2634,6 +2759,8 @@ for f in "${archive_files[@]}"; do
                 if (sz_num <= 0) invalid_size++;
             } else if (ext == "jxl" || ext == "pdf") {
                 # Allowed auxiliary media/documentation files (any name permitted at root)
+                aux_count++;
+                if (sz_num <= 0) invalid_size++;
                 aux_total_bytes += sz_num;
             } else if (ext == "txt") {
                 # Redundant text files (removed in Step 4; still counted in total uncompressed cap)
@@ -2649,6 +2776,11 @@ for f in "${archive_files[@]}"; do
         echo "Please decrypt or re-create \"$fname\" without a password before relaunching this script."
         echo "Aborting the process"
         exit 1
+    elif [[ "$archive_status" == "HAS_SYMLINK" ]]; then
+        echo "Found an archive named \"$fname\" that contains symbolic links (symlinks inside archives are not supported)."
+        echo "Please replace any symbolic links inside \"$fname\" with regular files before relaunching this script."
+        echo "Aborting the process"
+        exit 1
     elif [[ "$archive_status" == "HAS_SUBDIR" ]]; then
         echo "Found an archive named \"$fname\" that contains subdirectories."
         echo "Please flatten the directory structure inside \"$fname\" so all files are at the root of the archive before relaunching this script."
@@ -2660,17 +2792,27 @@ for f in "${archive_files[@]}"; do
         echo "Aborting the process"
         exit 1
     elif [[ "$archive_status" == "TOO_MANY_FILES" ]]; then
-        echo "Found an archive named \"$fname\" containing more than 100 files (maximum allowed in an input archive)."
+        echo "Found an archive named \"$fname\" containing more than 200 files (maximum allowed in an input archive)."
+        echo "Fix or remove the non-compliant archive before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "TOO_MANY_BIN_FILES" ]]; then
+        echo "Found an archive named \"$fname\" containing more than 99 BIN tracks (maximum allowed under the Red Book CD-ROM standard)."
+        echo "Fix or remove the non-compliant archive before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    elif [[ "$archive_status" == "TOO_MANY_AUX_FILES" ]]; then
+        echo "Found an archive named \"$fname\" containing more than 99 combined JXL/PDF extra files (maximum allowed in an input archive)."
         echo "Fix or remove the non-compliant archive before relaunching this script."
         echo "Aborting the process"
         exit 1
     elif [[ "$archive_status" == "TOO_MANY_NON_TXT_FILES" ]]; then
-        echo "Found an archive named \"$fname\" containing 100 non-text files with no .txt file to replace (leaving no room for Verification.txt within the 100-file limit)."
+        echo "Found an archive named \"$fname\" containing 200 non-text files with no .txt file to replace (leaving no room for Verification.txt within the 200-file limit)."
         echo "Fix or remove the non-compliant archive before relaunching this script."
         echo "Aborting the process"
         exit 1
     elif [[ "$archive_status" == "INVALID_SIZE" ]]; then
-        echo "Found an archive named \"$fname\" containing an empty disc file or an unreadable internal file size."
+        echo "Found an archive named \"$fname\" containing an empty disc or extra file, or an unreadable internal file size."
         echo "Fix or remove the non-compliant archive before relaunching this script."
         echo "Aborting the process"
         exit 1
@@ -2685,7 +2827,7 @@ for f in "${archive_files[@]}"; do
         echo "Aborting the process"
         exit 1
     elif [[ "$archive_status" == "AUX_TOO_LARGE" ]]; then
-        echo "Found an archive named \"$fname\" whose combined JXL/PDF extra files exceed the 39.875 MiB (40,832 KiB) limit."
+        echo "Found an archive named \"$fname\" whose combined JXL/PDF extra files exceed the 39.50 MiB (40,448 KiB) limit."
         echo "Fix or remove the non-compliant archive before relaunching this script."
         echo "Aborting the process"
         exit 1
@@ -2734,7 +2876,7 @@ if [[ -d "$GAMES_DIR" ]]; then
     for f in "${archive_files[@]}"; do
         fname=$(basename "$f")
         dup_base="${fname%.[7][zZ]}"
-        if [[ -f "$GAMES_DIR/${dup_base}.7z" || -f "$GAMES_DIR/$fname" ]]; then
+        if [[ -f "$GAMES_DIR/${dup_base}.7z" || -f "$GAMES_DIR/${dup_base}.7Z" ]]; then
             duplicate_archives+=("$f")
         fi
     done
@@ -2857,7 +2999,7 @@ if [[ -d "$GAMES_DIR" ]]; then
                         echo "-> Created directory: \"$SKIPPED_DIR\""
                     fi
                     for dup_f in "${skipped_duplicates[@]}"; do
-                        mv -f "$dup_f" "$SKIPPED_DIR/"
+                        mv -f -- "$dup_f" "$SKIPPED_DIR/"
                     done
                     echo "-> Moved ${#skipped_duplicates[@]} duplicate ${dup_word} to \"$SKIPPED_DIR\"."
                     echo ""
@@ -2958,7 +3100,7 @@ if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
         if [[ "$base_archive_epoch" -lt "$MIN_BASE_EPOCH" ]]; then
             echo "⚠️  WARNING: The first archive's timestamp ($first_archive_utc) is older than 2014-01-01 00:00:00 UTC."
             echo "Error: Cannot use '--timestamp first' when the first archive's timestamp is older than 2014-01-01T00:00:00Z."
-            echo "Please specify a custom ISO 8601 timestamp on or after 2014-01-01T00:00:00Z via '--timestamp YYYY-MM-DDTHH:mm:ss±hh:mm'."
+            echo "Please specify a custom ISO 8601 timestamp on or after 2014-01-01T00:00:00Z via '--timestamp YYYY-MM-DDTHH:mm:ssZ' or '--timestamp YYYY-MM-DDTHH:mm:ss±hh:mm'."
             exit 1
         fi
         echo "-> Non-interactive mode (--timestamp first): Keeping first archive's timestamp as base."
@@ -2984,7 +3126,7 @@ else
 
     if [[ "$prompt_custom_ts" -eq 1 ]]; then
         while true; do
-            read -r -p "Enter the date and time in the ISO 8601 format (i.e. YYYY-MM-DDTHH:mm:ss±hh:mm, e.g. 2020-03-04T00:00:00+09:00): " user_iso_ts || abort_on_eof
+            read -r -p "Enter the date and time in the ISO 8601 format (YYYY-MM-DDTHH:mm:ssZ or ±hh:mm, e.g. 2020-03-04T00:00:00+09:00): " user_iso_ts || abort_on_eof
             ts_rc=0
             validate_iso_timestamp "$user_iso_ts" || ts_rc=$?
             if [[ "$ts_rc" -eq 0 ]]; then
@@ -2997,7 +3139,7 @@ else
             elif [[ "$ts_rc" -eq 2 ]]; then
                 echo "Error: Base timestamp cannot be older than 2014-01-01T00:00:00Z (2014-01-01 00:00:00 UTC)."
             else
-                echo "Error: Invalid ISO 8601 date/time or calendar value. Please follow YYYY-MM-DDTHH:mm:ss±hh:mm (e.g. 2020-03-04T00:00:00+09:00)."
+                echo "Error: Invalid ISO 8601 date/time or calendar value. Please follow YYYY-MM-DDTHH:mm:ssZ or YYYY-MM-DDTHH:mm:ss±hh:mm (e.g. 2020-03-04T00:00:00Z or 2020-03-04T00:00:00+09:00)."
             fi
         done
     fi
@@ -3341,7 +3483,7 @@ if [[ "${#skipped_duplicates[@]}" -gt 0 ]]; then
         echo "-> Created directory: \"$SKIPPED_DIR\""
     fi
     for dup_f in "${skipped_duplicates[@]}"; do
-        mv -f "$dup_f" "$SKIPPED_DIR/"
+        mv -f -- "$dup_f" "$SKIPPED_DIR/"
     done
     if [[ "${#skipped_duplicates[@]}" -eq 1 ]]; then
         echo "-> Moved 1 duplicate archive to \"$SKIPPED_DIR\"."
@@ -3376,7 +3518,7 @@ total_new_bytes=0
 # Shared base options for 7z ultra-compression passes
 SEVENZ_BASE_OPTS=(
     -t7z -m0=LZMA2 -mmf=bt4 -mmt="$COMPRESSION_THREADS" -mx9 -md=512m -mfb=256 -mmc=256 -mqs=on
-    -sccUTF-8 -bb0 -bse0 -bsp1 -snl -mtm=on -mtc=off -mta=off
+    -spd -sccUTF-8 -bb0 -bse0 -bsp1 -snl -mtm=on -mtc=off -mta=off
 )
 
 # Create temporary staging root directories for extracted files and newly compressed archives
@@ -3423,7 +3565,7 @@ for file in "${archive_files[@]}"; do
         if [[ -n "$rel_p" && -n "$file_m" ]]; then
             file_methods["$rel_p"]="$file_m"
         fi
-    done < <(7z l -t7z -slt -p -sccUTF-8 -- "$file" | awk '
+    done < <(7z l -t7z -slt -p -spd -sccUTF-8 -- "$file" | awk '
         BEGIN { header_done = 0; path = ""; method = ""; }
         { sub(/\r$/, ""); }
         /^----------/ { header_done = 1; next; }
@@ -3471,7 +3613,9 @@ for file in "${archive_files[@]}"; do
     extract_log="$LOG_TMP_DIR/extract_progress.log"
     : > "$extract_log"
 
-    7z x -t7z -p -aos -bsp1 -sccUTF-8 -mmemuse="${SEVENZ_MEMUSE_MIB}m" -o"$ext_dir" -- "$file" > "$extract_log" 2>&1 &
+    (
+        cd -- "$ext_dir" && exec 7z x -t7z -p -spd -aos -bsp1 -sccUTF-8 -mmemuse="${SEVENZ_MEMUSE_MIB}m" -- "$file"
+    ) > "$extract_log" 2>&1 &
     extract_pid=$!
     active_pid="$extract_pid"
 
@@ -3586,7 +3730,9 @@ for file in "${archive_files[@]}"; do
     done < <(
         find "$ext_dir" -type f \( -iname "*.iso" -o -iname "*.bin" \) -print0 | sort -z -V
         find "$ext_dir" -type f -iname "*.cue" -print0 | sort -z -V
-        find "$ext_dir" -type f ! -iname "*.iso" ! -iname "*.bin" ! -iname "*.cue" -print0 | sort -z -V
+        find "$ext_dir" -type f -iname "*.jxl" -print0 | sort -z -V
+        find "$ext_dir" -type f -iname "*.pdf" -print0 | sort -z -V
+        find "$ext_dir" -type f ! -iname "*.iso" ! -iname "*.bin" ! -iname "*.cue" ! -iname "*.jxl" ! -iname "*.pdf" -print0 | sort -z -V
     )
 
     kill -TERM "$fetch_timer_pid" 2>/dev/null || true
@@ -3634,7 +3780,7 @@ for file in "${archive_files[@]}"; do
         echo "-> Verified PlayStation 2 ISO image: $ps2_boot_exec (BOOT2 = $ps2_boot_raw)."
 
         # Standard DVD ISO layout parsing (in UTC)
-        internal_date=$( (TZ=UTC 7z l -sccUTF-8 -- "$iso_file" 2>/dev/null || true) | awk '/^[0-9]{4}-[0-9]{2}-[0-9]{2}/ {print $1, $2}' | sort | tail -n 1)
+        internal_date=$( (TZ=UTC 7z l -spd -sccUTF-8 -- "$iso_file" 2>/dev/null || true) | awk '/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ && $2 ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/ {print $1, $2}' | sort | tail -n 1)
         base_target_file="$iso_file"
 
     elif [[ -n "$bin_file" && -n "$cue_file" ]]; then
@@ -3652,7 +3798,8 @@ for file in "${archive_files[@]}"; do
             actual_bins+="$(basename "$bf")"
         done < <(find "$ext_dir" -type f -iname "*.bin" -print0 | sort -z -V)
 
-        cue_bins=$(awk '
+        cue_bins=$(LC_ALL=C awk '
+            NR == 1 { sub(/^\357\273\277/, ""); }
             {
                 sub(/\r$/, "");
                 if (match($0, /^[[:space:]]*[Ff][Ii][Ll][Ee][[:space:]]+/)) {
@@ -3692,7 +3839,8 @@ for file in "${archive_files[@]}"; do
         echo "-> CUE sheet FILE references and 2352-byte BIN sector alignment verified."
         echo "-> Generating temporary track mapping via bchunk..."
 
-        track1_mode=$(awk '
+        track1_mode=$(LC_ALL=C awk '
+            NR == 1 { sub(/^\357\273\277/, ""); }
             {
                 sub(/\r$/, "");
                 if (match(toupper($0), /^[[:space:]]*TRACK[[:space:]]+0*1[[:space:]]+[A-Z0-9\/]+/)) {
@@ -3710,34 +3858,36 @@ for file in "${archive_files[@]}"; do
             track1_mode="MODE2/2352"
         fi
 
-        # Run bchunk inside the staging folder using a dedicated single-track CUE descriptor for Track 01
-        # so multi-BIN CUE sheets (where Track 02 resets INDEX to 00:02:00) never truncate Track 01
+        # Run bchunk inside an isolated private subdirectory of $ext_dir using a dedicated single-track
+        # CUE descriptor for Track 01 (../<bin> avoids option injection on leading '-' filenames and
+        # prevents collisions with any user extra files in $ext_dir)
+        bchunk_dir=$(mktemp -d "$ext_dir/.ps2_bchunk_XXXXXX")
         (
-            cd -- "$ext_dir"
+            cd -- "$bchunk_dir"
             {
                 printf 'FILE "%s" BINARY\n' "$(basename "$bin_file")"
                 printf '  TRACK 01 %s\n' "$track1_mode"
                 printf '    INDEX 01 00:00:00\n'
-            } > "temp_bchunk_scan.cue"
-            bchunk "$(basename "$bin_file")" "temp_bchunk_scan.cue" "temp_bchunk_scan" > /dev/null 2>&1 || true
+            } > "scan.cue"
+            bchunk "../$(basename "$bin_file")" "scan.cue" "scan" > /dev/null 2>&1 || true
         )
 
         # Locate the newly generated temporary data ISO (Track 01 first)
         temp_iso=""
-        IFS= read -r -d '' temp_iso < <(find "$ext_dir" -type f -name "temp_bchunk_scan*.iso" -print0 | sort -z -V) || true
+        IFS= read -r -d '' temp_iso < <(find "$bchunk_dir" -type f -name "scan*.iso" -print0 | sort -z -V) || true
 
         if [[ -z "$temp_iso" ]] || ! boot2_verified=$(verify_ps2_iso "$temp_iso"); then
-            find "$ext_dir" -type f -name "temp_bchunk_scan*" -delete
+            rm -rf -- "$bchunk_dir"
             fail_game "-> ERROR: \"$(basename "$bin_file")\" is not a valid PlayStation 2 game disc (missing root SYSTEM.CNF, BOOT2 = cdrom0: entry, or target boot executable)!"
         fi
         IFS=$'\t' read -r ps2_boot_exec ps2_boot_raw <<< "$boot2_verified"
         echo "-> Verified PlayStation 2 BIN/CUE image: $ps2_boot_exec (BOOT2 = $ps2_boot_raw)."
 
         # Parse the timestamp out of the clean ISO structure (in UTC)
-        internal_date=$( (TZ=UTC 7z l -sccUTF-8 -- "$temp_iso" 2>/dev/null || true) | awk '/^[0-9]{4}-[0-9]{2}-[0-9]{2}/ {print $1, $2}' | sort | tail -n 1)
+        internal_date=$( (TZ=UTC 7z l -spd -sccUTF-8 -- "$temp_iso" 2>/dev/null || true) | awk '/^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]/ && $2 ~ /^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/ {print $1, $2}' | sort | tail -n 1)
 
-        # Immediately purge the temporary CUE and conversion tracks so they aren't compressed
-        find "$ext_dir" -type f -name "temp_bchunk_scan*" -delete
+        # Immediately purge the temporary bchunk directory so it isn't compressed
+        rm -rf -- "$bchunk_dir"
         base_target_file="$bin_file"
     else
         fail_game "-> ERROR: No valid ISO or BIN/CUE disc image found in \"$ext_dir\"!"
@@ -3745,9 +3895,9 @@ for file in "${archive_files[@]}"; do
 
     # Apply historical metadata timestamps in UTC if image mapping was successful
     if [[ -n "$base_target_file" ]]; then
-        if [[ -n "$internal_date" ]]; then
+        if [[ -n "$internal_date" ]] && parsed_master_epoch=$(date -u -d "$internal_date" +%s 2>/dev/null); then
             echo "-> Success: Found original game mastering timestamp: $internal_date UTC"
-            base_epoch=$(date -u -d "$internal_date" +%s)
+            base_epoch="$parsed_master_epoch"
         else
             echo "-> Note: Internal date unreadable. Defaulting to 2013-12-31 00:00:00 UTC."
             # 2013-12-31T00:00:00Z = 1388448000
@@ -3803,7 +3953,11 @@ for file in "${archive_files[@]}"; do
 
     while IFS= read -r -d '' gfile; do
         ordered_gfiles+=("$gfile")
-    done < <(find "$ext_dir" -type f ! -iname "Verification.txt" ! -iname "*.iso" ! -iname "*.bin" ! -iname "*.cue" -print0 | sort -z -V)
+    done < <(
+        find "$ext_dir" -type f ! -iname "Verification.txt" -iname "*.jxl" -print0 | sort -z -V
+        find "$ext_dir" -type f ! -iname "Verification.txt" -iname "*.pdf" -print0 | sort -z -V
+        find "$ext_dir" -type f ! -iname "Verification.txt" ! -iname "*.iso" ! -iname "*.bin" ! -iname "*.cue" ! -iname "*.jxl" ! -iname "*.pdf" -print0 | sort -z -V
+    )
 
     declare -A dat_rom_size=()
     declare -A dat_rom_sha1=()
@@ -3868,7 +4022,7 @@ for file in "${archive_files[@]}"; do
 
     {
         echo ""
-        echo "This archive was created using ps2_archive_cleanser.sh (v2.6.1-2026-12-17) Copyright (c) 2026 zencatalyst."
+        echo "This archive was created using ps2_archive_cleanser.sh (v2.7.1-2026-12-23) Copyright (c) 2026 zencatalyst."
         echo ""
         print_creator_note_box
         echo ""
@@ -3903,8 +4057,8 @@ for file in "${archive_files[@]}"; do
     } > "$verif_file"
 
     verif_size=$(stat -c %s "$verif_file")
-    if [[ "$verif_size" -gt 131072 ]]; then
-        fail_game "-> ERROR: Generated Verification.txt for \"$base_name.7z\" is $verif_size bytes, exceeding the 128 KiB (131,072 bytes) limit."
+    if [[ "$verif_size" -gt 524288 ]]; then
+        fail_game "-> ERROR: Generated Verification.txt for \"$base_name.7z\" is $verif_size bytes, exceeding the 512 KiB (524,288 bytes) limit."
     fi
 
     echo "-> Verification.txt created."
@@ -3919,21 +4073,27 @@ for file in "${archive_files[@]}"; do
     v_fmt=$(format_tz_date "$verif_epoch" "%Y-%m-%d %H:%M:%S (UTC%:z)")
     echo "   - Verification.txt: $v_fmt"
 
-    # Stamp JXL files sequentially starting 1 second after Verification.txt
-    while IFS= read -r -d '' jxl_f; do
+    # Stamp all JXL files together 1 second after Verification.txt (if any exist)
+    mapfile -d '' -t jxl_stamp_files < <(find "$ext_dir" -type f -iname "*.jxl" -print0 | sort -z -V)
+    if [[ "${#jxl_stamp_files[@]}" -gt 0 ]]; then
         curr_aux_epoch=$((curr_aux_epoch + 1))
-        touch -d "@$curr_aux_epoch" "$jxl_f"
         jxl_fmt=$(format_tz_date "$curr_aux_epoch" "%Y-%m-%d %H:%M:%S (UTC%:z)")
-        echo "   - $(basename "$jxl_f"): $jxl_fmt"
-    done < <(find "$ext_dir" -type f -iname "*.jxl" -print0 | sort -z -V)
+        for jxl_f in "${jxl_stamp_files[@]}"; do
+            touch -d "@$curr_aux_epoch" "$jxl_f"
+            echo "   - $(basename "$jxl_f"): $jxl_fmt"
+        done
+    fi
 
-    # Stamp PDF files sequentially following JXL files
-    while IFS= read -r -d '' pdf_f; do
+    # Stamp all PDF files together 1 second after JXL files (or 1 second after Verification.txt if no JXL files exist)
+    mapfile -d '' -t pdf_stamp_files < <(find "$ext_dir" -type f -iname "*.pdf" -print0 | sort -z -V)
+    if [[ "${#pdf_stamp_files[@]}" -gt 0 ]]; then
         curr_aux_epoch=$((curr_aux_epoch + 1))
-        touch -d "@$curr_aux_epoch" "$pdf_f"
         pdf_fmt=$(format_tz_date "$curr_aux_epoch" "%Y-%m-%d %H:%M:%S (UTC%:z)")
-        echo "   - $(basename "$pdf_f"): $pdf_fmt"
-    done < <(find "$ext_dir" -type f -iname "*.pdf" -print0 | sort -z -V)
+        for pdf_f in "${pdf_stamp_files[@]}"; do
+            touch -d "@$curr_aux_epoch" "$pdf_f"
+            echo "   - $(basename "$pdf_f"): $pdf_fmt"
+        done
+    fi
 
     echo "-> Applied new clean timestamps to Verification.txt and auxiliary files."
 
@@ -4030,7 +4190,7 @@ for file in "${archive_files[@]}"; do
     awk '{print "  [CRC32] " $0}' <<< "$new_crc"
 
     # Verify the final compression format of the core disc image (.iso or .bin)
-    final_method=$(7z l -t7z -slt -sccUTF-8 -- "$new_archive" | awk '
+    final_method=$(7z l -t7z -slt -spd -sccUTF-8 -- "$new_archive" | awk '
         BEGIN { header_done = 0; is_disc = 0; }
         { sub(/\r$/, ""); }
         /^----------/ { header_done = 1; next; }
@@ -4093,7 +4253,7 @@ for file in "${archive_files[@]}"; do
     formatted_archive_stamp=$(format_tz_date "$archive_stamp_epoch" "%Y-%m-%d %H:%M:%S (UTC%:z)")
     echo "-> Stamped archive \"${base_name}.7z\" with timestamp: $formatted_archive_stamp"
 
-    mv "$new_archive" "$file"
+    mv -f -- "$new_archive" "$file"
     active_new_archive=""
     echo "-> Updated archive in target directory."
 
@@ -4101,7 +4261,10 @@ for file in "${archive_files[@]}"; do
     active_ext_dir=""
     echo "-> Cleaned up temporary extracted files."
 
-    mv -f "$file" "$GAMES_DIR/${base_name}.7z"
+    mv -f -- "$file" "$GAMES_DIR/${base_name}.7z"
+    if [[ -f "$GAMES_DIR/${base_name}.7Z" && ! "$GAMES_DIR/${base_name}.7Z" -ef "$GAMES_DIR/${base_name}.7z" ]]; then
+        rm -f -- "$GAMES_DIR/${base_name}.7Z"
+    fi
     echo "-> Moved cleaned archive to \"$GAMES_DIR/$base_name.7z\""
     drop_file_cache "$GAMES_DIR/${base_name}.7z"
 

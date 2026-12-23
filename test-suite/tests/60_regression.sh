@@ -12,7 +12,7 @@ d=$(newdir ia "$FIX"/iso/*.7z "$FIX"/cd/*.7z)
 python3 "$ROOT/tools/pty_drive.py" --script "$SCRIPT" --dir "$d" --out "$WORK/pty.out" > "$WORK/prompts.txt" 2>&1; rc=$?
 eq "interactive run exits 0" 0 "$rc"
 eq "both games are in PS2-Games" "Test CD Game (USA).7z|Test Game (USA).7z" "$(ls "$d/PS2-Games" | paste -sd'|')"
-if in_order "$WORK/prompts.txt" "scan for game archives" "proceed without Redump" "Do you want to proceed?" "keep working" 'create "PS2-Games"' "timestamp" "Enter choice" "new (output) archives" "input archive" "launch the task"; then ok "prompt order: scan, Redump, proceed, keep working, create PS2-Games, timestamp, hash menu, output test, input test, launch"; else bad "prompt order" "$(cut -c1-80 "$WORK/prompts.txt" | tr '\n' '|')"; fi
+if in_order "$WORK/prompts.txt" "scan for game archives" "proceed without Redump" "Do you want to proceed?" "keep working" 'create "PS2-Games"' "timestamp" "Enter choice" "new (output) archives" "input archive" "Creator's Note to" "launch the task"; then ok "prompt order: scan, Redump, proceed, keep working, create PS2-Games, timestamp, hash menu, output test, input test, launch"; else bad "prompt order" "$(cut -c1-80 "$WORK/prompts.txt" | tr '\n' '|')"; fi
 iso_sha=$(rhash --sha1 --simple "$FIX/ref/Test Game (USA).iso" | cut -c1-40)
 cd_bin=$(rhash --sha1 --simple "$FIX/refcd/Test CD Game (USA).bin" | cut -c1-40); cd_cue=$(rhash --sha1 --simple "$FIX/refcd/Test CD Game (USA).cue" | cut -c1-40)
 eq "ISO manifest SHA-1 equals an independent rhash" "$iso_sha" "$(manifest_of "$d/PS2-Games/Test Game (USA).7z" | sha1s /dev/stdin | head -1)"
