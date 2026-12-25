@@ -23,7 +23,7 @@ Turns a folder of `.7z` PS2 dumps into a highly compressed, consistent, verified
 ## ✨ Features
 
 - **Aggressive, extraction-friendly recompression.** LZMA2 (`-mmf=bt4`) with 4 compression threads by default (configurable from `4` to `32` in even steps via `--compression-threads`), a 512 MiB dictionary (512 MiB parallel chunks), `-mfb=256`, and `-mmc=256`. All valid even thread counts (`4`–`32`) produce bit-identical archives. Every archive is built with 2 or 3 independent internal blocks (`Verification.txt`, optional `.jxl`/`.pdf` extras, and the core disc image block), so `7zip`, PeaZip, and similar tools can decompress in parallel (up to 9 threads on DVD-5 and 16 on DVD-9) with a large speed-up over single-threaded LZMA archives, and extract manifests or extras without reading the game block.
-- **Strict input validation.** Accepts only single-volume, unencrypted `.7z` archives. Enforces a flat root directory, no internal symlinks, no `.7z`/`.7Z` extension-case collisions, matching base file names (including multi-track `Name (Track n).bin` layouts), valid CUE `FILE` references (with UTF-8 BOM support), exact sector alignment (2048-byte ISO or 2352-byte raw BIN), non-empty disc and extra files, and PS2 size/count caps (up to 200 input files / 199 non-`.txt` files, max 99 BIN tracks, max 99 combined `.jxl`/`.pdf` extras, 8,152 MiB ISO, 808 MiB combined BIN tracks, 39.50 MiB combined `.jxl`/`.pdf` extras, and 8,192 MiB total uncompressed size).
+- **Strict input validation.** Accepts only single-volume, unencrypted `.7z` archives. Enforces a flat root directory, no internal symlinks, no `.7z`/`.7Z` extension-case collisions, matching base file names (including multi-track `Name (Track n).bin` layouts), valid CUE `FILE` references (with UTF-8 BOM support), exact sector alignment (2048-byte ISO or 2352-byte raw BIN), non-empty disc and extra files, and PS2 size/count caps (up to 200 input files, max 99 BIN tracks, max 99 combined `.jxl`/`.pdf` extras, 8,152 MiB ISO, 808 MiB combined BIN tracks, 39.50 MiB extras, and 8,192 MiB total uncompressed size).
 - **Real PS2 disc checks.** Inspects the disc filesystem for a root `SYSTEM.CNF`, a `BOOT2 = cdrom0:` entry, and the target boot executable inside the image.
 - **Two-stage [Redump](https://redump.info/) verification.** Drop a Redump PS2 `.dat` file next to your archives and the script checks name, size, and CRC32 *before* extraction, then name, size, and SHA-1 on the extracted discs.
 - **Embedded manifest & Creator's Note.** Generates a `Verification.txt` (capped at 512 KiB) containing a 100-column Creator's Note box (optional custom note or `-`), the BOOT2 executable, Redump verification status, and CRC32, SHA-1, SHA-512, and SHA3-512 checksums for every surviving file.
@@ -36,7 +36,7 @@ Turns a folder of `.7z` PS2 dumps into a highly compressed, consistent, verified
 ## 🚀 Quick start
 
 > [!CAUTION]
-> **`v1.0.0` is deprecated** due to critical bugs and should not be used. Upgrade to `v2.7.1-2026-12-23` or later.
+> **`v1.0.0` is deprecated** due to critical bugs and should not be used. Upgrade to `v2.7.2-2026-12-25` or later.
 
 ```bash
 # 1. Get the script
@@ -118,10 +118,10 @@ Game (Japan).7z
 
 **Input rules and caps:**
 
-- **Container:** Single-volume, unencrypted `.7z` only (any internal codec supported by FOSS `7zip` works—LZMA, LZMA2, Copy, PPMd, BZip2, Deflate, etc.). Non-`.7z` files renamed to `.7z`, encrypted `.7z` archives (header-encrypted or data-encrypted, even a single encrypted extra file), archives containing internal symbolic links, and input names differing only in `.7z`/`.7Z` case are rejected in Stage 1. Archive/file names with wildcard characters (`?`, `*`), BIN/CUE names starting with `-`, read-only (`0444`) input `.7z` files, and `.cue` sheets with a UTF-8 BOM are all handled safely.
+- **Container:** Single-volume, unencrypted `.7z` only (any internal codec supported by FOSS `7zip` works—LZMA, LZMA2, Copy, PPMd, BZip2, Deflate, etc.). Non-`.7z` files renamed to `.7z`, encrypted `.7z` archives (header-encrypted or data-encrypted, even a single encrypted extra file), archives with empty or dot-segment base names (`.7z`, `..7z`, `...7z`), archives containing internal symbolic links, and input names differing only in `.7z`/`.7Z` case are rejected in Stage 1. Archive/file names with wildcard characters (`?`, `*`), BIN/CUE names starting with `-`, read-only (`0444`) input `.7z` files, and `.cue` sheets with a UTF-8 BOM are all handled safely.
 - **Ignored files:** Symlinked `.7z` files are skipped for safety with a notice. Other archive formats (`.zip`, `.rar`, `.wim`, `.tar`, `.gz`/`.tgz`, `.bz2`/`.tbz`/`.tbz2`, `.xz`/`.txz`, `.zst`/`.tzst`, `.lz`, `.lz4`, `.lzma`, `.lzh`/`.lha`, `.cab`, `.arj`, `.ace`) and split volumes (`.7z.001+`, `.zip.001+`, `.rar.001+`, `.z01+`, `.r00+`) in the target directory are ignored with a notice and never modified.
 - **Allowed extensions inside `.7z`:** `.iso`, `.bin`, `.cue`, `.txt`, `.jxl`, `.pdf`. Any other file type (such as `.nfo` or `.jpg`) is rejected. The optional `.txt`, `.jxl`, and `.pdf` files can have any filename at the root.
-- **File count & size limits:** Maximum **200** input files per archive with at most **199** non-`.txt` files (leaving room for `Verification.txt`), max **99** BIN tracks (Red Book CD-ROM ceiling), max **99** combined `.jxl`/`.pdf` extras, **8,152 MiB** ISO, **808 MiB** combined BIN tracks, **39.50 MiB** (40,448 KiB) combined `.jxl`/`.pdf` extras, and **8,192 MiB** (8.00 GiB) total uncompressed contents. Zero-byte disc images and zero-byte `.jxl`/`.pdf` extras are rejected.
+- **File count & size limits:** Maximum **200** input files per archive, max **99** BIN tracks (Red Book CD-ROM ceiling), max **99** combined `.jxl`/`.pdf` extras (ensuring at most 199 non-`.txt` files and leaving room for `Verification.txt`), **8,152 MiB** ISO, **808 MiB** combined BIN tracks, **39.50 MiB** (40,448 KiB) extras, and **8,192 MiB** (8.00 GiB) total uncompressed contents. Zero-byte disc images and zero-byte `.jxl`/`.pdf` extras are rejected.
 - **Fail-fast validation:** Any non-compliant archive stops the run in Stage 1 *before* any file is moved or modified, naming the offending archive and reason.
 
 ### Output
@@ -312,7 +312,7 @@ On systems below the recommended thresholds, extra *"Do you want to proceed anyw
 
 ## ⌨️ Bash completion
 
-`completions/ps2_archive_cleanser.sh` provides Bash tab completion for all CLI flags (queried dynamically from the script so they stay in sync, resolving `~/`, quoted, and escaped-space command paths) and option values: `-t`/`--timestamp` (`first`), `--display-hash` (`SHA-1`, `SHA-512`, `SHA3-512`, `1`–`3`), `--compression-threads` (even `4`–`32`), `--env-ram-usage` (`512m`, `1g`, `2g`, `3g`, `4g`, `8g`), directory paths for `-d`/`--target-dir` and `--ramdisk-dir`, and file paths for `--creator-note-file` (supporting both `--opt val` and `--opt=val` forms, while suppressing flag suggestions after `--bool-flag=`).
+`completions/ps2_archive_cleanser.sh` provides Bash tab completion for all CLI flags (queried dynamically from the script so they stay in sync, resolving `~/`, quoted, and backslash-escaped command paths) and option values: `-t`/`--timestamp` (`first`), `--display-hash` (`SHA-1`, `SHA-512`, `SHA3-512`, `1`–`3`), `--compression-threads` (even `4`–`32`), `--env-ram-usage` (`512m`, `1g`, `2g`, `3g`, `4g`, `8g`), directory paths for `-d`/`--target-dir` and `--ramdisk-dir`, and file paths for `--creator-note-file` (supporting both `--opt val` and `--opt=val` forms, while suppressing flag suggestions after `--bool-flag=` and short options followed by `=`).
 
 **Install for autoloading** (when `ps2_archive_cleanser.sh` is on your `PATH`, e.g., `~/.local/bin`):
 
@@ -387,7 +387,7 @@ See [`test-suite/README.md`](test-suite/README.md) for full details, options (`-
 
 ### Verified environments
 
-For `v2.7.1`, the full regression suite (`1,362 passed, 0 failed, 0 skipped`) passed across **Alpine Linux 3.24**, **Debian 13**, **openSUSE Tumbleweed**, **Arch Linux**, and **Fedora 44** with `7zip` `25.01`–`26.06`. On **Ubuntu 26.04.1** (`uutils` `0.10.0`), all script behaviors passed after fixing two test-harness bugs (`uutils timeout` rejecting non-UTF-8 arguments and a timing-sensitive Step 8 progress poll assertion); the quick-mode suite is also verified on Ubuntu 24.04 with `7zip` `23.01`:
+For `v2.7.2`, the full regression suite (`1,406 passed, 0 failed, 0 skipped`) passed across **Alpine Linux 3.24**, **Debian 13**, **openSUSE Tumbleweed**, **Arch Linux**, **Ubuntu 26.04.1** (`uutils` `0.10.0`), and **Fedora 44** with `7zip` `25.01`–`26.06`; the quick-mode suite is also verified on Ubuntu 24.04 with `7zip` `23.01`:
 
 | Distribution | Bash | `awk` | Coreutils | `7zip` | Time zone tested |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -452,7 +452,7 @@ LZMA2 with `-md=512m` uses substantial memory during compression (~11.51 GiB at 
 <details>
 <summary><b>"Error: Temporary directory …" or "Failed to create temporary log directory"</b></summary>
 
-The script creates a private `0700` temp directory under `${TMPDIR:-/tmp}` for `7zip` progress logs (relative `TMPDIR`, `-d`, and `--ramdisk-dir` paths are supported). Make sure `TMPDIR` (or `/tmp`) exists, is a writable directory, and has free space.
+The script creates a private `0700` temp directory under `${TMPDIR:-/tmp}` for `7zip` progress logs (relative `TMPDIR`, `-d`, `--target-dir`, and `--ramdisk-dir` paths are supported; a name that starts with `-` must be written as `--target-dir=-name`, `--ramdisk-dir=-name`, or `./-name`). Make sure `TMPDIR` (or `/tmp`) exists, is a writable directory, and has free space.
 
 </details>
 
@@ -478,6 +478,10 @@ When reporting a problem, include the output of `./ps2_archive_cleanser.sh --ver
 ## ⚖️ Legal note
 
 This project does not download or distribute game content; it only processes archives you already have. You are responsible for complying with the laws that apply to you.
+
+## 🎨 Artwork (`assets/`)
+
+Project logo files live in [`assets/`](assets/): `assets/logo.png` (displayed in this README) and `assets/logo-4096.png` (high-resolution 4096×4096 master source).
 
 ## 📜 License
 

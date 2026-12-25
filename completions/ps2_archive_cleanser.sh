@@ -11,7 +11,7 @@
 #   source /path/to/ps2-archive-cleanser/completions/ps2_archive_cleanser.sh
 
 _ps2_archive_cleanser_completions() {
-    local cur prev prev2 cmd resolved_cmd flags opt val prefix has_eq
+    local cur prev prev2 cmd resolved_cmd flags opt val prefix has_eq was_quoted unescaped rest
     COMPREPLY=()
     cmd="${COMP_WORDS[0]}"
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -33,10 +33,20 @@ _ps2_archive_cleanser_completions() {
         opt="$prev2"
         val="$cur"
         has_eq=1
+    elif [[ "$prev" == "=" && "$prev2" == -* ]]; then
+        has_eq=1
+    elif [[ "$cur" == "=" && "$prev" == --* ]]; then
+        opt="$prev"
+        val=""
+        has_eq=1
+    elif [[ "$cur" == "=" && "$prev" == -* ]]; then
+        has_eq=1
     elif [[ "$cur" == --*=* ]]; then
         opt="${cur%%=*}"
         val="${cur#*=}"
         prefix="${opt}="
+        has_eq=1
+    elif [[ "$cur" == -*=* ]]; then
         has_eq=1
     else
         opt="$prev"
@@ -75,23 +85,42 @@ _ps2_archive_cleanser_completions() {
             ;;
     esac
 
-    # Do not fall through to flag completion after '--bool-flag='
+    # Do not fall through to flag completion after '--bool-flag=' or '-x='
     if (( has_eq )); then
         return 0
     fi
 
     if [[ "$cur" == -* || -z "$cur" ]]; then
         resolved_cmd="$cmd"
+        was_quoted=0
         if [[ "$resolved_cmd" == \"*\" && ${#resolved_cmd} -ge 2 ]]; then
             resolved_cmd="${resolved_cmd:1:${#resolved_cmd}-2}"
+            was_quoted=1
         elif [[ "$resolved_cmd" == \'*\' && ${#resolved_cmd} -ge 2 ]]; then
             resolved_cmd="${resolved_cmd:1:${#resolved_cmd}-2}"
+            was_quoted=1
         fi
-        # shellcheck disable=SC2088  # a literal ~/ is intended: the completion sees the word unexpanded
-        if [[ "$resolved_cmd" == "~/"* ]]; then
-            resolved_cmd="${HOME}/${resolved_cmd#\~/}"
+        if (( ! was_quoted )); then
+            # shellcheck disable=SC2088  # a literal ~/ is intended: the completion sees the word unexpanded
+            if [[ "$resolved_cmd" == "~/"* ]]; then
+                resolved_cmd="${HOME}/${resolved_cmd#\~/}"
+            fi
+            if [[ "$resolved_cmd" == *\\* ]]; then
+                unescaped=""
+                rest="$resolved_cmd"
+                while [[ "$rest" == *\\* ]]; do
+                    unescaped+="${rest%%\\*}"
+                    rest="${rest#*\\}"
+                    if [[ -n "$rest" ]]; then
+                        unescaped+="${rest:0:1}"
+                        rest="${rest:1}"
+                    else
+                        unescaped+="\\"
+                    fi
+                done
+                resolved_cmd="${unescaped}${rest}"
+            fi
         fi
-        resolved_cmd="${resolved_cmd//\\ / }"
 
         flags=""
         if command -v "$resolved_cmd" >/dev/null 2>&1; then

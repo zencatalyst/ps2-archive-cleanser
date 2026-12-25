@@ -64,7 +64,7 @@ eq "  not even for a value that starts with '-'" "" "$(comp 2 ./ps2_archive_clea
 eq "the command found through PATH (ps2_archive_cleanser.sh --val)" "--validate-only" "$(comp 1 ps2_archive_cleanser.sh --val)"
 eq "the command given with an absolute path" "--validate-only" "$(comp 1 "$CD/ps2_archive_cleanser.sh" --valid)"
 eq "a command that does not exist: nothing, and no error text" "" "$(comp 1 ./does_not_exist.sh --val)"
-echo "-- v2.7.0: '=' after an option that takes no value, and the command written as ~/..., quoted, or with escaped spaces"
+echo "-- v2.7.x: '=' after an option that takes no value, and the command written as ~/..., quoted, or with escaped spaces"
 eq "--validate-only= : nothing is offered (it does not fall through to all flags)" "" "$(comp 1 ./ps2_archive_cleanser.sh --validate-only=)"
 eq "--validate-only = (split words): nothing is offered" "" "$(comp 3 ./ps2_archive_cleanser.sh --validate-only = "")"
 eq "-y= : nothing is offered" "" "$(comp 1 ./ps2_archive_cleanser.sh -y=)"
@@ -74,6 +74,28 @@ eq "the command as ~/bin/ps2_archive_cleanser.sh (HOME is expanded)" "--validate
 eq "the command in double quotes, with a space in the path" "--validate-only" "$(comp 1 "\"$CD2/dir with space/ps2_archive_cleanser.sh\"" --val)"
 eq "the command in single quotes, with a space in the path" "--validate-only" "$(comp 1 "'$CD2/dir with space/ps2_archive_cleanser.sh'" --val)"
 eq "the command with escaped spaces (dir\\ with\\ space)" "--validate-only" "$(comp 1 "$CD2/dir\\ with\\ space/ps2_archive_cleanser.sh" --val)"
+echo "-- v2.7.2: '=' after a short flag, backslash-escaped command paths, and --creator-note against every flag"
+for f in -y -d -t; do eq "$f = (split words): nothing is offered" "" "$(comp 3 ./ps2_archive_cleanser.sh "$f" = "")"; done
+eq "-t= (one word): nothing is offered" "" "$(comp 1 ./ps2_archive_cleanser.sh -t=)"
+odd="$CD2/odd (x) [y] \\z"; mkdir -p "$odd"; cp "$SCRIPT" "$odd/ps2_archive_cleanser.sh"; chmod +x "$odd/ps2_archive_cleanser.sh"
+eq "a command path with escaped spaces, (), [] and a backslash" "--validate-only" "$(comp 1 "$(printf '%q' "$odd/ps2_archive_cleanser.sh")" --val)"
+eq "  the same path in single quotes is taken literally" "--validate-only" "$(comp 1 "'$odd/ps2_archive_cleanser.sh'" --val)"
+eq "  a single-quoted ~/ is not expanded: nothing" "" "$(comp 1 "'~/bin/ps2_archive_cleanser.sh'" --val)"
+swallowed=""
+while read -r f; do
+  # these five act before argument parsing, wherever they appear: they print their page and nothing is run
+  case $f in -h|--help|-v|--version|--ram-usage-guide) continue;; esac
+  out=$(timeout 20 "$BASH_BIN" "$SCRIPT" -y -t first --creator-note "$f" < /dev/null 2>&1)
+  case $out in *"got option '$f'"*) ;; *) swallowed="$swallowed $f";; esac
+done < "$WORK/flags/comp.txt"
+eq "--creator-note refuses each listed flag (other than those five) as its text" "" "$swallowed"
+echo "-- v2.7.2: Tab right after '=' (bash passes '=' itself as the current word)"
+eq "--display-hash= lists the six values" "$(comp 2 ./ps2_archive_cleanser.sh --display-hash "")" "$(comp 2 ./ps2_archive_cleanser.sh --display-hash =)"
+eq "  and they are not empty" 6 "$(comp 2 ./ps2_archive_cleanser.sh --display-hash = | wc -w)"
+eq "--timestamp= offers 'first'" "first" "$(comp 2 ./ps2_archive_cleanser.sh --timestamp =)"
+eq "--target-dir= lists directories" "$(comp 2 ./ps2_archive_cleanser.sh --target-dir "")" "$(comp 2 ./ps2_archive_cleanser.sh --target-dir =)"
+eq "--validate-only= offers nothing" "" "$(comp 2 ./ps2_archive_cleanser.sh --validate-only =)"
+for f in -t -d -y; do eq "$f= offers nothing" "" "$(comp 2 ./ps2_archive_cleanser.sh "$f" =)"; done
 reg=$("$BASH_BIN" -c 'source "$1"; complete -p ps2_archive_cleanser.sh ./ps2_archive_cleanser.sh' _ "$COMP" 2>&1)
 eq "registered for 'ps2_archive_cleanser.sh' and './ps2_archive_cleanser.sh'" "2" "$(printf '%s\n' "$reg" | grep -a -c -- '-F _ps2_archive_cleanser_completions')"
 eq "sourcing the file prints nothing" "" "$("$BASH_BIN" -c 'source "$1"' _ "$COMP" 2>&1)"

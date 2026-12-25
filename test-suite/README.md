@@ -84,7 +84,7 @@ issue that is still present, `XPASS` a known issue that no longer reproduces (mo
 | `diagnostics` | v2.5.1-v2.5.3 features: encrypted archives: header-encrypted ones fail fast on a pty instead of hanging on a password prompt, data-encrypted ones (and archives with a single encrypted extra file) are rejected in Stage 1 before any input test or extraction, real 7-Zip error reasons and their fallbacks, live `Progress:` during `7z t`, every `7z l/t/x` call on an input `.7z` carries `-p`, the private `0700` temp directory for 7-Zip progress logs (removed on success, failure, SIGINT and SIGTERM, never in the staging area), an unusable `TMPDIR` (missing, regular file, dangling symlink, read-only, trailing slash) rejected before anything is touched, a failing `mktemp` (detected before the launch in `-y`, interactive and input-test runs; a declined launch leaves `TMPDIR` untouched), `-t7z` on every call on a `.7z` (real gzip/bzip2/xz/zip/tar files renamed to `.7z` are rejected in Stage 1), and the `Verification.txt` layout |
 | `regression` | interactive run through a pty (prompt order), hashes vs `rhash`, hash menu, Redump match/mismatch, timestamps, duplicate handling, ramdisk modes, staging collision, symlink/relative/`CDPATH` paths, page-cache eviction |
 | `caps` | size and count caps at the exact byte (BIN, extras up to 39.50 MiB, 99 `.jxl`/`.pdf`, 99 BIN tracks, 200 files in total, `Verification.txt` between 128 KiB and 512 KiB, 0-byte extras; ISO in `--full`) |
-| `hardening` | v2.7.0 fixes, each with a real run: a read-only input (skipped as root), `.7z`/`.7Z` name collisions, long Creator's Note lines (no hang or crash), wildcard characters in names (including `*`), relative `-d`, `TMPDIR` and `--ramdisk-dir`, the `Z` timestamp suffix, a BOM in `.cue` and a BIN starting with `-`, symlinks inside an archive, the 7-Zip reason for a failed compression pass, an unreadable disc date, ramfs free space, DAT selection by `<version>`, `.jxl`/`.pdf` order and timestamps, an empty `--ramdisk-dir` |
+| `hardening` | v2.7.x fixes (including dot-only archive names, paths starting with `-` and a bare `-`), each with a real run: a read-only input (skipped as root), `.7z`/`.7Z` name collisions, long Creator's Note lines (no hang or crash), wildcard characters in names (including `*`), relative `-d`, `TMPDIR` and `--ramdisk-dir`, the `Z` timestamp suffix, a BOM in `.cue` and a BIN starting with `-`, symlinks inside an archive, the 7-Zip reason for a failed compression pass, an unreadable disc date, ramfs free space, DAT selection by `<version>`, `.jxl`/`.pdf` order and timestamps, an empty `--ramdisk-dir` |
 | `known_issues` | documented weaknesses, reported as `xfail` until fixed (currently none) |
 
 `--full` adds: 120 MiB games (3-pass progress, real game-pass signals, Step 3 signals, names with `%`), all thread
@@ -128,14 +128,11 @@ updating if the script's messages change.
 
 ## Verified environments
 
-For `v2.7.1` the full suite (1,362 checks) passed, with no failures and nothing skipped, in Fedora 44 (Bash 5.3, 7-Zip
+For `v2.7.2` the full suite (1,406 checks) passed, with no failures and nothing skipped, in Fedora 44 (Bash 5.3, 7-Zip
 26.06), Debian 13 (Bash 5.2, mawk, 7-Zip 25.01), openSUSE Tumbleweed, Alpine Linux 3.24 (musl libc, BusyBox
-`awk`/`sed`/`grep`, GNU coreutils installed, 7-Zip 26.01) and Arch Linux containers. Ubuntu 26.04 (mawk, uutils
-coreutils 0.10.0) passed all but the invalid-byte check in `hardening`, a bug in that check (uutils `timeout` refuses a
-non-UTF-8 argument); it has been fixed, and a second Ubuntu run passed it (1,361 of 1,362; the one failure was a
-timing-dependent progress check in `step8`, since relaxed). The quick suite also runs with 7-Zip 23.01. The suites
-detect regressions: against older releases of the script the checks fail exactly where the behavior or the wording
-changed.
+`awk`/`sed`/`grep`, GNU coreutils installed, 7-Zip 26.01), Arch Linux and Ubuntu 26.04 (mawk, uutils coreutils 0.10.0)
+containers. The quick suite also runs with 7-Zip 23.01. The suites detect regressions: against older releases of the
+script the checks fail exactly where the behavior or the wording changed.
 
 ## Maintaining
 

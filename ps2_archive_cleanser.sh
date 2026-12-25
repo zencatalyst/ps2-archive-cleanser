@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 
-# ps2_archive_cleanser.sh (v2.7.1-2026-12-23 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment.
+# ps2_archive_cleanser.sh (v2.7.2-2026-12-25 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment.
 
 set -euo pipefail
 avail_locales=$(locale -a 2>/dev/null || true)
@@ -48,12 +48,17 @@ validate_tmp_dir() {
 
 ensure_log_tmp_dir() {
     local tmp_base="${TMPDIR:-/tmp}"
+    local tmp_base_cd="$tmp_base"
+    local tmp_base_abs=""
+    if [[ "$tmp_base_cd" == "-" ]]; then
+        tmp_base_cd="./-"
+    fi
     if [[ -z "$LOG_TMP_DIR" || ! -d "$LOG_TMP_DIR" ]]; then
-        if ! LOG_TMP_DIR=$(mktemp -d "${tmp_base%/}/ps2_archive_cleanser.XXXXXX" 2>/dev/null); then
+        if ! tmp_base_abs=$(cd -P -- "$tmp_base_cd" >/dev/null 2>&1 && pwd) || \
+           ! LOG_TMP_DIR=$(mktemp -d "${tmp_base_abs%/}/ps2_archive_cleanser.XXXXXX" 2>/dev/null); then
             LOG_TMP_DIR=""
             fail_game "Error: Failed to create temporary log directory in \"$tmp_base\" (check permissions and available space)."
         fi
-        LOG_TMP_DIR=$(cd -P -- "$LOG_TMP_DIR" >/dev/null && pwd)
     fi
 }
 
@@ -264,13 +269,12 @@ print_help() {
     echo "  README.md). Every input archive is validated to ensure a flat root directory"
     echo "  structure, matching base filenames (including multi-track \"Name (Track n).bin\""
     echo "  layouts), valid CUE sheet FILE references, exact sector alignment (2048-byte"
-    echo "  ISO or 2352-byte raw BIN sectors), and PS2 limits (max 200 input files with at"
-    echo "  most 199 non-.txt files, max 99 BIN tracks, max 99 combined JXL/PDF extras,"
-    echo "  8,152 MiB ISO, 808 MiB combined BIN tracks, 39.50 MiB combined JXL/PDF extras,"
-    echo "  and 8,192 MiB total uncompressed size; generated Verification.txt is capped at"
-    echo "  512 KiB). The script also inspects the disc filesystem to verify a valid root"
-    echo "  SYSTEM.CNF, a \"BOOT2 = cdrom0:\" entry, and the existence of the target boot"
-    echo "  executable inside the disc image."
+    echo "  ISO or 2352-byte raw BIN sectors), and PS2 limits (max 200 input files,"
+    echo "  max 99 BIN tracks, max 99 combined JXL/PDF extras, 8,152 MiB ISO, 808 MiB"
+    echo "  combined BIN tracks, 39.50 MiB extras, and 8,192 MiB total uncompressed size;"
+    echo "  generated Verification.txt is capped at 512 KiB). The script also inspects"
+    echo "  the disc filesystem to verify a valid root SYSTEM.CNF, a \"BOOT2 = cdrom0:\""
+    echo "  entry, and the existence of the target boot executable inside the disc image."
     echo ""
     echo "- If a Redump PlayStation 2 \".dat\" XML file is present in the target"
     echo "  directory, the script automatically detects it and offers two-stage"
@@ -423,7 +427,7 @@ print_help() {
 
 print_version() {
     echo ""
-    echo "ps2_archive_cleanser.sh v2.7.1-2026-12-23"
+    echo "ps2_archive_cleanser.sh v2.7.2-2026-12-25"
     echo "Copyright (c) 2026, zencatalyst."
     echo "Repository: https://github.com/zencatalyst/ps2-archive-cleanser"
     echo ""
@@ -1227,6 +1231,9 @@ if [[ "$USE_TARGET_DIR" -eq 1 ]]; then
         echo "Error: Target directory \"$CLI_TARGET_DIR\" is not accessible (permission denied)."
         exit 1
     fi
+    if [[ "$CLI_TARGET_DIR" == "-" ]]; then
+        CLI_TARGET_DIR="./-"
+    fi
     TARGET_DIR=$(cd -P -- "$CLI_TARGET_DIR" >/dev/null && pwd)
 else
     TARGET_DIR=$(pwd -P)
@@ -1242,8 +1249,8 @@ if [[ ! -r "$TARGET_DIR" || ! -w "$TARGET_DIR" || ! -x "$TARGET_DIR" ]]; then
     exit 1
 fi
 
-target_fstype=$(stat -f -c %T "$TARGET_DIR" 2>/dev/null || true)
-target_df_type=$({ df -P -T "$TARGET_DIR" | awk 'NR==2 {print $2}'; } 2>/dev/null || true)
+target_fstype=$(stat -f -c %T -- "$TARGET_DIR" 2>/dev/null || true)
+target_df_type=$({ df -P -T -- "$TARGET_DIR" | awk 'NR==2 {print $2}'; } 2>/dev/null || true)
 if [[ "${target_fstype,,}" == "ramfs" || "${target_df_type,,}" == "ramfs" ]]; then
     TARGET_IS_RAMFS=1
 fi
@@ -1251,7 +1258,7 @@ if [[ "${target_fstype,,}" == "tmpfs" || "${target_fstype,,}" == "ramfs" || \
       "${target_df_type,,}" == "tmpfs" || "${target_df_type,,}" == "ramfs" ]]; then
     TARGET_ON_RAMDISK=1
 fi
-target_dev_id=$(stat -L -c %d "$TARGET_DIR" 2>/dev/null || true)
+target_dev_id=$(stat -L -c %d -- "$TARGET_DIR" 2>/dev/null || true)
 
 # Validate --ramdisk-dir path, permissions, and tmpfs/ramfs filesystem backing up front
 if [[ "$USE_RAMDISK" -eq 1 ]]; then
@@ -1267,8 +1274,12 @@ if [[ "$USE_RAMDISK" -eq 1 ]]; then
         echo "Error: Ramdisk directory \"$RAMDISK_DIR\" is not writable (permission denied)."
         exit 1
     fi
-    ramdisk_fstype=$(stat -f -c %T "$RAMDISK_DIR" 2>/dev/null || true)
-    ramdisk_df_type=$({ df -P -T "$RAMDISK_DIR" | awk 'NR==2 {print $2}'; } 2>/dev/null || true)
+    if [[ "$RAMDISK_DIR" == "-" ]]; then
+        RAMDISK_DIR="./-"
+    fi
+    RAMDISK_DIR=$(cd -P -- "$RAMDISK_DIR" >/dev/null && pwd)
+    ramdisk_fstype=$(stat -f -c %T -- "$RAMDISK_DIR" 2>/dev/null || true)
+    ramdisk_df_type=$({ df -P -T -- "$RAMDISK_DIR" | awk 'NR==2 {print $2}'; } 2>/dev/null || true)
     if [[ "${ramdisk_fstype,,}" == "ramfs" || "${ramdisk_df_type,,}" == "ramfs" ]]; then
         RAMDISK_IS_RAMFS=1
     fi
@@ -1277,8 +1288,7 @@ if [[ "$USE_RAMDISK" -eq 1 ]]; then
         echo "Error: Directory \"$RAMDISK_DIR\" is not backed by a ramdisk (tmpfs or ramfs) filesystem (detected: ${ramdisk_fstype:-unknown})."
         exit 1
     fi
-    RAMDISK_DIR=$(cd -P -- "$RAMDISK_DIR" >/dev/null && pwd)
-    ramdisk_dev_id=$(stat -L -c %d "$RAMDISK_DIR" 2>/dev/null || true)
+    ramdisk_dev_id=$(stat -L -c %d -- "$RAMDISK_DIR" 2>/dev/null || true)
 
     if [[ "$TARGET_ON_RAMDISK" -eq 1 ]]; then
         if [[ ( -n "$target_dev_id" && -n "$ramdisk_dev_id" && "$target_dev_id" == "$ramdisk_dev_id" ) || \
@@ -1289,7 +1299,7 @@ if [[ "$USE_RAMDISK" -eq 1 ]]; then
 fi
 
 echo ""
-echo "ps2_archive_cleanser.sh (v2.7.1-2026-12-23 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment."
+echo "ps2_archive_cleanser.sh (v2.7.2-2026-12-25 Copyright (c) 2026 zencatalyst) - Automates extracting, cleaning, recompressing, and multi-format timestamp alignment."
 echo ""
 
 # ==============================================================================
@@ -2215,6 +2225,10 @@ run_compress_pass() {
             last_overall_pct="$overall_pct"
         fi
     fi
+    now=$(date +%s)
+    elapsed=$((now - compress_start))
+    printf "\r   Progress: %3d%% | Elapsed time: %02dm %02ds  [Pass %d/%d: %s]\033[K" \
+        "$last_overall_pct" $((elapsed / 60)) $((elapsed % 60)) "$pass_num" "$pass_total" "$pass_label"
 }
 
 # Helper to extract the first concise error reason from a 7z log file
@@ -2482,11 +2496,17 @@ if [[ "$staging_collision" -eq 1 ]]; then
     exit 1
 fi
 
-# Reject input archives whose names differ only in .7z/.7Z extension case
+# Reject invalid base names (.7z, ..7z, ...7z) and input archives differing only in .7z/.7Z extension case
 declare -A seen_input_bases=()
 for f in "${archive_files[@]}"; do
     fname=$(basename "$f")
     expected_base="${fname%.[7][zZ]}"
+    if [[ -z "$expected_base" || "$expected_base" == "." || "$expected_base" == ".." ]]; then
+        echo "Found an archive with an invalid base name (\"$fname\")."
+        echo "Please remove or rename this archive before relaunching this script."
+        echo "Aborting the process"
+        exit 1
+    fi
     if [[ -v seen_input_bases["$expected_base"] ]]; then
         echo "Found duplicate archive names differing only in extension case (\"${seen_input_bases["$expected_base"]}\" and \"$fname\")."
         echo "Please remove or rename one of the duplicate archives before relaunching this script."
@@ -2511,9 +2531,8 @@ for f in "${archive_files[@]}"; do
         BEGIN {
             expected_base = ENVIRON["EXPECTED_BASE"];
             MAX_ARCHIVE_FILES = 200;          # Hard cap of 200 files in an input archive
-            MAX_NON_TXT_FILES = 199;          # Max 199 surviving non-.txt files (leaves >= 1 slot for Verification.txt)
             MAX_BIN_FILES = 99;               # Max 99 BIN tracks (Red Book CD-ROM ceiling)
-            MAX_AUX_FILES = 99;               # Max 99 combined JXL/PDF extra files
+            MAX_AUX_FILES = 99;               # Max 99 combined JXL/PDF extras (99 BIN + 1 CUE + 99 extras <= 199, reserving slot 200 for Verification.txt)
             MAX_ISO_BYTES = 8547991552;       # 8,152 MiB (DVD-9 ceiling)
             MAX_BIN_BYTES = 847249408;        # 808 MiB (80-min raw 2352-byte CD-ROM ceiling)
             MAX_AUX_BYTES = 41418752;         # 39.50 MiB (40,448 KiB combined JXL/PDF cap)
@@ -2521,7 +2540,6 @@ for f in "${archive_files[@]}"; do
 
             header_done = 0;
             file_count = 0;
-            txt_count = 0;
             iso_count = 0;
             bin_count = 0;
             cue_count = 0;
@@ -2686,11 +2704,6 @@ for f in "${archive_files[@]}"; do
                 exit;
             }
 
-            if ((file_count - txt_count) > MAX_NON_TXT_FILES) {
-                print "TOO_MANY_NON_TXT_FILES";
-                exit;
-            }
-
             if (invalid_size > 0) {
                 print "INVALID_SIZE";
                 exit;
@@ -2763,8 +2776,7 @@ for f in "${archive_files[@]}"; do
                 if (sz_num <= 0) invalid_size++;
                 aux_total_bytes += sz_num;
             } else if (ext == "txt") {
-                # Redundant text files (removed in Step 4; still counted in total uncompressed cap)
-                txt_count++;
+                # Redundant text files (removed in Step 4; still counted in total file count and uncompressed caps)
             } else {
                 invalid_ext++;
             }
@@ -2803,11 +2815,6 @@ for f in "${archive_files[@]}"; do
         exit 1
     elif [[ "$archive_status" == "TOO_MANY_AUX_FILES" ]]; then
         echo "Found an archive named \"$fname\" containing more than 99 combined JXL/PDF extra files (maximum allowed in an input archive)."
-        echo "Fix or remove the non-compliant archive before relaunching this script."
-        echo "Aborting the process"
-        exit 1
-    elif [[ "$archive_status" == "TOO_MANY_NON_TXT_FILES" ]]; then
-        echo "Found an archive named \"$fname\" containing 200 non-text files with no .txt file to replace (leaving no room for Verification.txt within the 200-file limit)."
         echo "Fix or remove the non-compliant archive before relaunching this script."
         echo "Aborting the process"
         exit 1
@@ -4022,7 +4029,7 @@ for file in "${archive_files[@]}"; do
 
     {
         echo ""
-        echo "This archive was created using ps2_archive_cleanser.sh (v2.7.1-2026-12-23) Copyright (c) 2026 zencatalyst."
+        echo "This archive was created using ps2_archive_cleanser.sh (v2.7.2-2026-12-25) Copyright (c) 2026 zencatalyst."
         echo ""
         print_creator_note_box
         echo ""

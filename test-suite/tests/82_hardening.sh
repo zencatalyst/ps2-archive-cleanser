@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 . "$ROOT/lib/lib.sh"
-# v2.7.0 hardening (audit findings F01-F08 and F11-F15; F09 is in 81_completion.sh, F10 in 79_creator_note.sh and the
+# v2.7.x hardening (audit findings F01-F08 and F11-F15; F09 is in 81_completion.sh, F10 in 79_creator_note.sh and the
 # size limits, including 0-byte extras, in 70_caps.sh). Every block says what the older behavior was.
 export PATH="$SHIMS/nproc-gnu:$PATH" TRUE_CPUS=8
 D="$ROOT/tools/pty_drive.py"
@@ -237,3 +237,52 @@ if need_shm "a relative --ramdisk-dir"; then
   eq "a relative --ramdisk-dir: exit 0" 0 "$RC"
   eq "  the output is in PS2-Games" yes "$(there "$root/games/PS2-Games/Test Game (USA).7z")"
 fi
+
+echo "-- v2.7.2: archive names with an empty or dot-only base (.7z, ..7z, ...7z) are refused by name"
+for base in "" . ..; do
+  d=$(newdir h_dot); cp "$REF" "$WORK/$base.iso"
+  ( cd "$WORK" && "$REAL_7Z" a -t7z -mx1 -spd -bso0 -bsp0 "$d/$base.7z" "./$base.iso" > /dev/null ); echo notes > "$d/My notes.txt"
+  b=$(snapctime "$d")
+  timeout 120 "$BASH_BIN" "$SCRIPT" "${RUN[@]}" -d "$d" > "$WORK/h_dot.out" 2> "$WORK/h_dot.err"; rc=$?
+  eq "'$base.7z': exit 1" 1 "$rc"
+  OUT="$WORK/h_dot.out"; out_has "  named as an invalid base name" "invalid base name \(\"$base\.7z\"\)"
+  eq "  nothing on stderr" "" "$(cat "$WORK/h_dot.err")"
+  eq "  nothing was touched" "$b" "$(snapctime "$d")"
+done
+
+echo "-- v2.7.2: relative paths that start with '-' (v2.7.1: TMPDIR=-x failed)"
+root=$(newdir h_dash); mkdir -p -- "$root/-games" "$root/-tmp"; cp "$FIX"/iso/*.7z "$root/-games/"
+pushd "$root" > /dev/null || exit 1; TMPDIR=-tmp run_cleanser "${RUN[@]}" --target-dir=-games; popd > /dev/null || exit 1
+eq "TMPDIR=-tmp with --target-dir=-games: exit 0" 0 "$RC"
+eq "  the output is in PS2-Games" yes "$(there "$root/-games/PS2-Games/Test Game (USA).7z")"
+eq "  the temporary log folder is removed" "" "$(ls -A -- "$root/-tmp")"
+if need_shm "--ramdisk-dir=-rd"; then
+  mkdir -p -- "$SHM/h_dashrd/-rd"; rm -rf -- "$root/-games"; mkdir -p -- "$root/-games"; cp "$FIX"/iso/*.7z "$root/-games/"
+  pushd "$SHM/h_dashrd" > /dev/null || exit 1; run_cleanser "${RUN[@]}" -d "$root/-games" --ramdisk-dir=-rd; popd > /dev/null || exit 1
+  eq "--ramdisk-dir=-rd: exit 0" 0 "$RC"
+  eq "  the output is in PS2-Games" yes "$(there "$root/-games/PS2-Games/Test Game (USA).7z")"
+fi
+
+echo "-- v2.7.2: a path that is exactly '-' means ./-, not \$OLDPWD (older: 'cd -- -' went to the previous directory)"
+root=$(newdir h_bare); mkdir -p -- "$root/here/-" "$root/previous"; cp "$FIX"/iso/*.7z "$root/here/-/"; cp "$FIX"/iso/*.7z "$root/previous/"
+b=$(snapctime "$root/previous")
+pushd "$root/here" > /dev/null || exit 1; OLDPWD="$root/previous" run_cleanser "${RUN[@]}" --target-dir=-; popd > /dev/null || exit 1
+eq "--target-dir=-: exit 0" 0 "$RC"
+eq "  the folder named '-' is processed" yes "$(there "$root/here/-/PS2-Games/Test Game (USA).7z")"
+eq "  the previous directory is untouched" "$b" "$(snapctime "$root/previous")"
+if need_shm "a bare '-' for --ramdisk-dir"; then
+  mkdir -p "$SHM/h_bareprev" "$SHM/h_barehere/-"; rm -f -- "$root/here/-"/*.7z; cp "$FIX"/iso/*.7z "$root/previous/"
+  pushd "$root/here" > /dev/null || exit 1; OLDPWD="$SHM/h_bareprev" run_cleanser "${VO[@]}" -d "$root/previous" --ramdisk-dir=-; popd > /dev/null || exit 1
+  eq "--ramdisk-dir=- with './-' on disk and a tmpfs previous directory: exit 1" 1 "$RC"
+  out_has "  './-' is the one checked" "not backed by a ramdisk"
+  pushd "$SHM/h_barehere" > /dev/null || exit 1; OLDPWD="$root/previous" run_cleanser "${VO[@]}" -d "$root/previous" --ramdisk-dir=-; popd > /dev/null || exit 1
+  eq "--ramdisk-dir=- with './-' on tmpfs: exit 0" 0 "$RC"
+fi
+mkdir -p "$root/plain"; rm -rf -- "$root/previous/PS2-Games"; cp "$FIX"/iso/*.7z "$root/previous/"
+pushd "$root/plain" > /dev/null || exit 1; TMPDIR=- run_cleanser "${RUN[@]}" -d "$root/previous"; popd > /dev/null || exit 1
+eq "TMPDIR=- without a './-' folder, a real run: exit 1" 1 "$RC"
+out_has "  refused" 'Temporary directory "-" does not exist'
+# with a './-' folder the log folder must go there: an unusable OLDPWD shows whether 'cd -' was used
+pushd "$root/here" > /dev/null || exit 1; TMPDIR=- OLDPWD="$root/no-such-dir" run_cleanser "${RUN[@]}" -d "$root/previous"; popd > /dev/null || exit 1
+eq "TMPDIR=- with a './-' folder and no usable previous directory: exit 0" 0 "$RC"
+eq "  the output is in PS2-Games" yes "$(there "$root/previous/PS2-Games/Test Game (USA).7z")"

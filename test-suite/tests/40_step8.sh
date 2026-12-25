@@ -87,6 +87,7 @@ progress_lines "$OUT" > "$WORK/prog2.txt"
 eq "  the Step 3 timer reached at least 2 s" yes "$(yes_if [ "$(grep -a -v 'Pass' "$WORK/prog2.txt" | sed -E 's/.*Elapsed time: ([0-9]+)m ([0-9]+)s.*/\1 \2/' | awk '{t=$1*60+$2; if (t>m) m=t} END{print m+0}')" -ge 2 ])"
 eq "  the Step 8 timer still never decreases" 0 "$(grep -a 'Pass' "$WORK/prog2.txt" | sed -E 's/.*Elapsed time: ([0-9]+)m ([0-9]+)s.*/\1 \2/' | awk '{t=$1*60+$2; if (NR>1 && t<p) b++; p=t} END{print b+0}')"
 eq "  and its passes are labelled in order" "manifest extras game" "$(grep -aoE 'Pass [0-9]/3: [a-z]+' "$WORK/prog2.txt" | awk '{print $3}' | uniq | tr '\n' ' ' | sed 's/ $//')"
+eq "  and the last Step 8 line shows 100% (v2.7.2 prints it after the last pass)" 100 "$(grep -a 'Pass' "$WORK/prog2.txt" | tail -1 | sed -E 's/.*Progress: *([0-9]+)%.*/\1/')"
 
 if need_full "slow Step 8 checks (progress, real game-pass signals, Step 3 signals, write amplification)"; then
   echo "-- (full) 3-pass run on a 120 MiB game: progress display"
@@ -98,9 +99,7 @@ if need_full "slow Step 8 checks (progress, real game-pass signals, Step 3 signa
   # only the Step 8 lines ('Pass'): Step 3 (extraction) prints "Progress" lines with a timer of its own that starts again at 0
   eq "Step 8 elapsed time never decreases (one timer across all passes)" 0 "$(grep -a 'Pass' "$WORK/prog.txt" | sed -E 's/.*Elapsed time: ([0-9]+)m ([0-9]+)s.*/\1 \2/' | awk '{t=$1*60+$2; if (NR>1 && t<p) b++; p=t} END{print b+0}')"
   eq "passes are labelled in order manifest, extras, game" "manifest extras game" "$(grep -aoE 'Pass [0-9]/3: [a-z]+' "$WORK/prog.txt" | awk '{print $3}' | uniq | tr '\n' ' ' | sed 's/ $//')"
-  # the script prints only while 7z is running, so the last value is whatever the last 1 s poll saw: it need not be near 100
-  last=$(grep -a 'Pass' "$WORK/prog.txt" | tail -1 | sed -E 's/.*Progress: *([0-9]+)%.*/\1/')
-  eq "last displayed percentage is above 0 and at most 100" yes "$(awk -v v="$last" 'BEGIN{print (v ~ /^[0-9]+$/ && v+0 > 0 && v+0 <= 100) ? "yes" : "no, it was [" v "]"}')"
+  eq "the last displayed percentage is 100" 100 "$(grep -a 'Pass' "$WORK/prog.txt" | tail -1 | sed -E 's/.*Progress: *([0-9]+)%.*/\1/')"
   out_lacks "no shell arithmetic/octal errors" "octal|syntax error|unbound variable"
   echo "-- (full) signals during the real game pass (a real .7z.tmp exists)"
   for sig in INT TERM; do
